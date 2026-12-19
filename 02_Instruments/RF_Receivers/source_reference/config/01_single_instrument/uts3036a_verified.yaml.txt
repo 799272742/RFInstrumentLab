@@ -1,0 +1,42 @@
+receiver:
+  id: uts3036a
+  status: VERIFIED_FALLBACK
+  source_acceptance_project: VXG_UTS_DPD_Acceptance_V1_0_15
+  resource: TCPIP::192.168.50.110::INSTR
+  visa_backend: '@py'
+  timeout_ms: 30000
+  expected_model: UTS3036A
+  expected_serial_number: ASAC125460003
+  expected_firmware: V1.04.0079
+iq:
+  center_frequency_hz: 13560000.0
+  span_hz: 2000000.0
+  rbw_hz: 10000.0
+  if_path_auto: true
+  attenuation_auto: false
+  attenuation_db: 10.0
+  preamplifier_enabled: false
+  average_enabled: false
+  fft_window: HANNing
+  trigger_source: IMMediate
+  info_query: :FETCh:SPECtrum1?
+  iq_query: :FETCh:SPECtrum0?
+  minimum_iq_points: 1000
+  historical_record_duration_us: 143.964
+use_cases:
+  cw:
+    allowed: true
+    meaning: CW/频谱/零跨度与短时稳定性
+  continuous_complex_iq:
+    allowed: true
+    meaning: 短帧连续复杂I/Q备用路径
+  pulse_10khz:
+    allowed: true
+    meaning: 100 us周期可被约143.964 us单帧完整覆盖
+  pulse_1khz:
+    allowed: false
+    meaning: 1 ms周期超出单帧记录窗；正式训练禁止多短帧拼接
+_notes:
+- 正式复数I/Q固定使用FETCh:SPECtrum1?读取时间轴信息，再用FETCh:SPECtrum0?读取交织复I/Q。
+- UTS在V8.5.0不承担1 kHz脉冲正式训练数据采集。
+- 原有UTS控制、Spectrum和I/Q核心代码继续保留并作为已验证路径复用。

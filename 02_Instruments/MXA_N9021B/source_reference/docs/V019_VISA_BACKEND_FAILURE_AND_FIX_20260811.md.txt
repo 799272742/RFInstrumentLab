@@ -1,0 +1,67 @@
+# V0.1.9 Step07启动失败：VISA Backend打包回归与修复（2026-08-11）
+
+## 真机现象
+
+V0.1.9运行Step07时，在任何VXG上传、RF开启或N9021B采集发生之前退出：
+
+```text
+STEP07 exception:
+VisaIOError('VI_ERROR_LIBRARY_NFOUND ... A code library required by VISA could not be located or loaded.')
+```
+
+控制台没有出现`reference metrics = ...`，结合Step07执行顺序可确定异常发生在：
+
+`MXASession(long_timeout=True)`
+
+即电脑端打开N9021B VISA会话阶段。
+
+## 根因
+
+这是**电脑端VISA backend选择问题**，不是：
+
+- N9021B硬件故障；
+- N9021B网络故障；
+- IQ Analyzer SCPI错误；
+- 2 MSa/s能力失效；
+- Keysight手册错误；
+- VXG/RF链路错误。
+
+V0.1.9打包时清理了`results/`运行目录，因此没有携带历史`selected_resource.json`。
+原`fixed_preferred`回退逻辑在没有selected_resource时固定返回：
+
+- N9021B资源：`TCPIP0::169.254.227.190::inst0::INSTR`
+- backend：系统默认VISA
+
+随后`pyvisa.ResourceManager()`尝试加载系统VISA动态库；当前这次Python进程无法定位对应vendor VISA library，因而抛出`VI_ERROR_LIBRARY_NFOUND`。
+
+同时，环境中`pyvisa-py`本身已安装，且项目本来就把`@py`定义为后备backend。
+
+## V0.1.9.1修复
+
+MXASession不再把“selected_resource/default backend”当成单点依赖，而是：
+
+1. 优先尝试历史/选中的backend；
+2. 尝试系统默认VISA；
+3. 若失败，自动尝试`@py`；
+4. 每一次成功打开后必须执行`*IDN?`；
+5. 只有型号、厂商、序列号匹配N9021B才接受；
+6. 控制台与JSON记录全部backend尝试及最终选中backend。
+
+因此，即使新版本ZIP没有任何运行时`selected_resource.json`，Step07也不会因为系统VISA DLL缺失而直接退出。
+
+## check_environment的新判据
+
+- `ResourceManager("@py")`必须能建立：硬性PASS条件；
+- 系统默认VISA若不可用：只报告`OPTIONAL/UNAVAILABLE`，不判环境失败；
+- 因为本项目对N9021B和VXG都可以使用TCPIP INSTR + pyvisa-py。
+
+## 对实验结论的影响
+
+无影响。V0.1.9失败发生在连接阶段，RF从未开启，Step06已经冻结的：
+
+- 125 kSa/s PASS；
+- 1 MSa/s PASS；
+- 2 MSa/s PASS；
+- Digital IF BW / Sample Rate ≈ 0.8；
+
+均不受影响。

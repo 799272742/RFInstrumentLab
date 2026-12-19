@@ -1,0 +1,60 @@
+# 跨仪器实验角色、固定链路编号和数据主线。
+project_experiment:
+  carrier_frequency_hz: 13.56e6
+  system_impedance_ohm: 50.0
+
+  fixed_low_power_chain:
+    C_TX1: "VXG端口出来的黑色2.4 mm同轴线"
+    C_TX2: "连接在C_TX1之后的粉色细同轴线"
+    TX0: "C_TX1 + C_TX2"
+    S0: "二路50 Ω功分器"
+    CA: "S0-A至UTS3036A RF INPUT"
+    CB: "S0-B至UPO2104HD CH3"
+    formal_topology: >-
+      VXG → C_TX1 → C_TX2 → S0；
+      S0-A → CA → UTS3036A；
+      S0-B → CB → UPO2104HD CH3。
+
+  keysight_m9484c_vxg_vector_source:
+    role: "custom_iq_replay_and_dpd_excitation"
+    rf_channel: 1
+    supports_custom_iq: true
+    single_instrument_status: "passed"
+    iq_playback_status: "passed"
+
+  uni_t_uts3036a_feedback_and_evaluation:
+    role:
+      - "primary_output_iq_capture"
+      - "frequency_domain_evaluation"
+    trace_is_training_iq: false
+    captured_iq_is_training_feedback: true
+    restart_network_check: "subnet mask must not be 0.0.0.0"
+
+  uni_t_upo2104hd_auxiliary_rf:
+    channel: 3
+    role:
+      - "low_power_raw_rf_preview"
+      - "cw_amplitude_cross_calibration"
+    normal_time_axis_is_training_reference: false
+    usb_short_capture_status: "passed"
+    raw_500k_status: "passed"
+    raw_5m_status: "not_prioritized"
+
+  keysight_dsox3104t_backup_feedback:
+    channel: 3
+    role: "backup_rf_waveform_capture"
+    maximum_harmonic: 5
+
+  data_mainline:
+    input_x_n: "PC/VXG digital complex IQ"
+    output_y_n: "UTS3036A captured complex IQ"
+    auxiliary_rf: "UPO2104HD CH3"
+
+  software_simulation:
+    sample_rate_hz: null
+    duration_s: null
+
+  dataset:
+    preserve_raw_data: true
+    allow_outlier_deletion: false
+    fabricate_or_beautify_results: false

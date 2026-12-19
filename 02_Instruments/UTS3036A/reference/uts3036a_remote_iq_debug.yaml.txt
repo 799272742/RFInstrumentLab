@@ -1,0 +1,170 @@
+uts3036a_remote_iq_debug:
+  debug_version: "1.5"
+
+  execution:
+    mode: offline_self_test   # offline_self_test | hardware_dual_path_final
+
+  safety:
+    allow_nonvolatile_upload: false
+    enable_vxg_rf: false
+    physical_connection_confirmed: false
+    splitter_outputs_terminated_confirmed: false
+    power_amplifier_disconnected_confirmed: false
+    uts_network_checked: false
+    manual_local_iq_setup_confirmed: false
+    manual_escape_after_run_confirmed: false
+
+  chain:
+    description: "VXG→C_TX1黑色2.4 mm线→C_TX2粉色细线→S0；S0-A+CA→UTS3036A；S0-B+CB→UPO2104HD CH3(50 Ω)"
+    excitation_path: "TX0 = C_TX1 + C_TX2"
+    power_amplifier: "必须完全断开"
+
+  operator_gate:
+    local_setup_timeout_s: 180.0
+    visual_timeout_s: 60.0
+    skip_waveform_if_spectrum_success: true
+
+    spectrum_local_setup_prompt: >-
+      VXG正在输出参考波形A。请在UTS前面板手动进入：Mode→IQ分析→Meas→复频谱测量。
+      确认Spectrum窗口和I/Q时域窗口均有正常数据，中心频率13.56 MHz，无Inf、无超量程或许可证提示。
+      正常按Y；本地复频谱仍异常按N。
+    spectrum_b_visual_prompt: >-
+      VXG已切换为参考波形B。若前面板仍处于Remote，请先按实体Esc返回本地，但不要退出复频谱测量。观察频谱或I/Q时域窗口是否明显改变：改变按Y；未改变按N；无法判断按U。
+
+    waveform_local_setup_prompt: >-
+      复频谱路径未通过。VXG已重新切换为参考波形A。若前面板仍处于Remote，请先按实体Esc。
+      请在UTS前面板手动进入：Mode→IQ分析→Meas→IQ波形测量。
+      确认I/Q波形和功率值正常、无Inf、无超量程或许可证提示。正常按Y；本地IQ波形仍异常按N。
+    waveform_b_visual_prompt: >-
+      VXG已切换为参考波形B。若前面板仍处于Remote，请先按实体Esc返回本地，但不要退出IQ波形测量。观察I/Q波形或包络是否明显改变：改变按Y；未改变按N；无法判断按U。
+
+  vxg:
+    resource: "TCPIP0::169.254.95.154::inst0::INSTR"
+    visa_backend: "@py"
+    timeout_ms: 30000
+    expected_model: "M9484C"
+    expected_serial_number: "MY65210003"
+    rf_channel: 1
+    signal_group: 1
+    signal_index: 1
+    carrier_frequency_hz: 13560000.0
+    output_power_dbm: -25.0
+    hard_limit_dbm: -10.0
+    waveform_basename: "DPD_UTS_IQ_FINAL_A"
+    second_waveform_basename: "DPD_UTS_IQ_FINAL_B"
+    waveform_msus: "NVCSVWFM1"
+    sample_rate_sps: 2000000.0
+    sample_count: 4096
+    amplitude_peak: 0.45
+    csv_decimal_places: 9
+    delete_existing_same_name_before_upload: true
+    delete_test_waveform_after_run: true
+
+    stimulus_profiles:
+      A:
+        random_seed: 13560
+        occupied_half_bandwidth_hz: 300000.0
+        description: "宽带周期参考I/Q"
+      B:
+        random_seed: 24680
+        occupied_half_bandwidth_hz: 120000.0
+        description: "窄带周期参考I/Q"
+
+    stimulus_settle_s: 2.0
+    cleanup_rf_off_retries: 3
+    cleanup_retry_delay_s: 0.2
+    cleanup_query_timeout_ms: 5000
+    emergency_reopen_for_rf_off: true
+    require_rf_off_confirmation: true
+    maximum_error_reads: 30
+
+  uts:
+    resource: "TCPIP::192.168.50.110::INSTR"
+    visa_backend: "@py"
+    timeout_ms: 30000
+    expected_model: "UTS3036A"
+    expected_serial_number: "ASAC125460003"
+    expected_firmware: "V1.04.0079"
+    control_timeout_ms: 5000
+    acquisition_timeout_ms: 20000
+    strict_query_only: true
+
+    # 全部为只读查询。某些参数只在对应测量模式下有效，失败仅记录。
+    state_queries:
+      - {name: identity, command: "*IDN?", timeout_ms: 5000, required: true}
+      - {name: current_module, command: ":INSTrument:SELect?", timeout_ms: 5000, required: true}
+      - {name: current_configuration, command: ":CONFigure?", timeout_ms: 5000, required: true}
+      - {name: center_frequency, command: ":FREQuency:CENTer?", timeout_ms: 5000, required: false}
+      - {name: continuous_state, command: ":INITiate:CONTinuous?", timeout_ms: 5000, required: false}
+      - {name: attenuation_auto, command: ":POWer:ATTenuation:AUTO?", timeout_ms: 5000, required: false}
+      - {name: attenuation, command: ":POWer:ATTenuation?", timeout_ms: 5000, required: false}
+      - {name: preamplifier, command: ":POWer:GAIN:STATe?", timeout_ms: 5000, required: false}
+      - {name: spectrum_span, command: ":SPECtrum:FREQuency:SPAN?", timeout_ms: 5000, required: false}
+      - {name: spectrum_rbw, command: ":SPECtrum:BANDwidth?", timeout_ms: 5000, required: false}
+      - {name: spectrum_average, command: ":SPECtrum:AVERage?", timeout_ms: 5000, required: false}
+      - {name: waveform_bandwidth, command: ":WAVeform:DIF:BANDwidth?", timeout_ms: 5000, required: false}
+      - {name: waveform_average, command: ":WAVeform:AVERage?", timeout_ms: 5000, required: false}
+      - {name: trigger_source, command: ":TRIGger:SOURce?", timeout_ms: 5000, required: false}
+      - {name: transfer_format, command: ":FORMat:TRACe:DATA?", timeout_ms: 5000, required: false}
+
+  spectrum:
+    fetch_repeat_count: 2
+    fetch_repeat_delay_s: 0.5
+    fetch_queries:
+      - {name: fetch_spectrum1, command: ":FETCh:SPECtrum1?", timeout_ms: 20000, required: true}
+      - {name: fetch_spectrum0, command: ":FETCh:SPECtrum0?", timeout_ms: 20000, required: false}
+      - {name: fetch_spectrum3, command: ":FETCh:SPECtrum3?", timeout_ms: 20000, required: false}
+    read_queries:
+      - {name: read_spectrum1, command: ":READ:SPECtrum1?"}
+      - {name: read_spectrum0_repeat1, command: ":READ:SPECtrum0?"}
+      - {name: read_spectrum0_repeat2, command: ":READ:SPECtrum0?"}
+      - {name: read_spectrum3_repeat1, command: ":READ:SPECtrum3?"}
+      - {name: read_spectrum3_repeat2, command: ":READ:SPECtrum3?"}
+
+  waveform:
+    fetch_repeat_count: 2
+    fetch_repeat_delay_s: 0.5
+    fetch_queries:
+      - {name: fetch_waveform1, command: ":FETCh:WAVeform1?", timeout_ms: 20000, required: true}
+      - {name: fetch_waveform2, command: ":FETCh:WAVeform2?", timeout_ms: 20000, required: false}
+      - {name: fetch_waveform0, command: ":FETCh:WAVeform0?", timeout_ms: 20000, required: true}
+    read_queries:
+      - {name: read_waveform1, command: ":READ:WAVeform1?"}
+      - {name: read_waveform2, command: ":READ:WAVeform2?"}
+      - {name: read_waveform0_repeat1, command: ":READ:WAVeform0?"}
+      - {name: read_waveform0_repeat2, command: ":READ:WAVeform0?"}
+
+  read_probe:
+    visa_timeout_ms: 15000
+    query_timeout_ms: 15000
+    hard_timeout_s: 25.0
+
+  analysis:
+    required_layout: "interleaved"
+    required_offset: 0
+    require_exact_value_count: true
+    require_active_power_finite: true
+    minimum_sample_points: 256
+    sample_points_integer_tolerance: 1.0e-6
+    minimum_valid_complex_points: 256
+    minimum_finite_pair_fraction: 1.0
+    minimum_nonzero_rms: 1.0e-12
+    maximum_abs_component: 1.0e6
+    maximum_header_values_to_skip_for_diagnostics: 32
+    raw_preview_values: 20
+    save_candidate_preview_points: 2000
+
+    waveform2_minimum_points: 256
+    waveform2_minimum_finite_fraction: 0.95
+    waveform2_maximum_abs_value: 1.0e12
+    waveform2_require_expected_count: false
+
+    repeat_rms_relative_tolerance: 0.40
+    repeat_sample_rate_relative_tolerance: 0.02
+    repeat_point_count_must_match: true
+
+    ab_require_raw_difference: true
+    ab_minimum_rms_bandwidth_relative_difference: 0.12
+    ab_maximum_normalized_spectral_correlation: 0.995
+    spectral_fft_points: 4096
+    occupied_power_fraction: 0.99

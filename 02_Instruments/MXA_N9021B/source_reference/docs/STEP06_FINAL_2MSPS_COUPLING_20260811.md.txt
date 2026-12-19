@@ -1,0 +1,44 @@
+# Step06真机冻结：2 MSa/s与0.8带宽耦合（2026-08-11）
+
+## 结论
+
+N9021B MY64162020、A.40.09，在IQ Analyzer BASIC/Waveform、IF Path Auto、当前B10M路径下：
+
+| 请求Sample Rate | 真机实际Sample Rate | 真机Digital IF BW | Digital IF BW / Sample Rate | 结果 |
+|---:|---:|---:|---:|---|
+| 125 kSa/s | 125 kSa/s | 100 kHz | 0.8 | PASS |
+| 1 MSa/s | 1 MSa/s | 800 kHz | 0.8 | PASS |
+| 2 MSa/s | 2 MSa/s | 1.6 MHz | 0.8 | PASS |
+
+**0.8不是“实际采样率只有设置值的80%”。**  
+实际Sample Rate严格等于请求值。0.8描述的是当前真机状态下`Digital IF BW / Sample Rate`的实测耦合关系。
+
+## 对实验的影响
+
+当前DPD参考I/Q为2 MSa/s、占用半带宽约±300 kHz，总占用带宽约600 kHz。
+2 MSa/s时真机Digital IF BW约1.6 MHz，因此对当前参考波形有充足余量，不会把2 MSa/s降成1.6 MSa/s，也不会造成20%的时间轴压缩。
+
+后续若信号占用带宽接近Digital IF BW边缘，应提高Sample Rate/可用IF带宽，并重新读取真机Digital IF BW；不要把0.8作为需要人工补偿采样率的系数。
+
+## 正式采集固定记录字段
+
+每次正式采集至少保存：
+
+- requested_sample_rate_sps
+- actual_sample_rate_sps
+- actual_digital_if_bw_hz
+- digital_if_bw_over_sample_rate
+- measurement_time_s
+- aperture_s_after_acquisition
+- waveform1_sample_time_s
+- waveform1_points
+- waveform0_complex_points
+
+## Aperture注意事项
+
+Step06发现修改Sample Rate后，`APERture?`在INIT前可能暂时保留上一档值。
+因此正式时间轴验收固定采用：
+
+`设置Sample Rate -> INIT/FETCH -> SRATe? -> APERture? -> Waveform1 sample time -> Waveform0点数`
+
+只有采集完成后的联合结果用于最终判定。

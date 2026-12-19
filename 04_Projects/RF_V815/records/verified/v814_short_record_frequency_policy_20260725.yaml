@@ -1,0 +1,19 @@
+record_type: design_correction
+project_version: V8.1.4
+source_run_version: V8.1.2_with_V8.1.3_hotfix
+observed_failure:
+  step: step07
+  power_point_dbm: -25.0
+  estimated_frequency_hz: 9727018.0
+  frequency_error_hz: -3832982.0
+  record_duration_us: 0.9996
+root_cause: >-
+  UPO NORMAL短记录仅约1 μs，FFT频率估计会随截取相位和显示记录波动；
+  将其作为严格载波频率门槛会产生随机误拒绝。
+policy:
+  step03_short_capture_frequency_gate: false
+  step03_raw_500k_frequency_gate: true
+  step05_three_instrument_cw_frequency_gate: false
+  step07_cw_power_calibration_frequency_gate: false
+  authoritative_frequency_measurement: UTS3036A carrier spectrum
+  authoritative_long_record_check: UPO RAW 500K

@@ -1,0 +1,1 @@
+OFFLINE 代表历史样本，LIVE 代表本次真实设备查询或接收。每次独立保存，检查 status.txt。

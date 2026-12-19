@@ -1,0 +1,178 @@
+from __future__ import annotations
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+import json,time
+import numpy as np
+import yaml
+from ._n9021b_io import open_resource,close_opened,safe_query,safe_write,drain_errors,backend_label
+PROJECT_ROOT=Path(__file__).resolve().parents[2]
+CONFIG_PATH=PROJECT_ROOT/"config/01_single_instrument/n9021b_verified.yaml"
+def load_verified_config()->dict[str,Any]:
+    return yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+def _clean_error_queue(rows):
+    if not rows:return False
+    last=rows[-1]
+    if not bool(last.get("ok",False)):return False
+    s=str(last.get("response","")).strip()
+    return s.startswith("+0") or s.startswith("0,") or s=="0"
+def _candidate_key(resource,backend):return str(resource),backend_label(backend)
+class N9021BSession:
+    def __init__(self,*,long_timeout=True):
+        cfg=load_verified_config()["receiver"]; timeout=int(cfg["long_timeout_ms"] if long_timeout else cfg["timeout_ms"])
+        resource=str(cfg["resource"]); socket_resource=str(cfg["scpi_socket_resource"]); explicit=str(cfg.get("explicit_windows_visa_library","")).strip()
+        candidates=[]
+        def add(res,backend,note):
+            key=_candidate_key(res,backend)
+            if all(_candidate_key(r,b)!=key for r,b,_ in candidates):candidates.append((res,backend,note))
+        if explicit:add(resource,explicit,"explicit Windows VISA DLL + VXI-11")
+        add(resource,None,"system default VISA + VXI-11"); add(resource,"@py","pyvisa-py + VXI-11"); add(socket_resource,"@py","pyvisa-py + SCPI Socket 5025"); add(socket_resource,"raw_socket","pure Python + SCPI Socket 5025")
+        self.opened=None; self.connection_attempts=[]
+        for res,backend,note in candidates:
+            opened=None; attempt={"resource":res,"backend":backend_label(backend),"note":note}
+            try:
+                opened=open_resource(res,backend=backend,timeout_ms=timeout); q=safe_query(opened.inst,"*IDN?",timeout_ms=min(timeout,5000)); attempt["idn"]=q
+                if not q["ok"]:raise RuntimeError(q["error"])
+                text=str(q["response"]).upper()
+                if str(cfg["expected_model"]).upper() not in text:raise RuntimeError(f"unexpected model: {q['response']}")
+                if str(cfg["expected_serial_number"]).upper() not in text:raise RuntimeError(f"unexpected serial: {q['response']}")
+                self.connection_attempts.append({**attempt,"ok":True}); self.opened=opened; self.inst=opened.inst; self.selection={"resource":res,"backend":backend_label(backend),"note":note,"idn":q["response"]}; break
+            except Exception as exc:
+                attempt["ok"]=False; attempt["error"]=repr(exc); self.connection_attempts.append(attempt)
+                if opened is not None:close_opened(opened)
+        if self.opened is None:raise RuntimeError(f"N9021B所有已验证transport均连接失败: {self.connection_attempts}")
+    def write_clean(self,cmd,timeout_ms=10000):
+        w=safe_write(self.inst,cmd,timeout_ms=timeout_ms); errs=drain_errors(self.inst)
+        if not w["ok"] or not _clean_error_queue(errs):raise RuntimeError(f"N9021B command failed: {cmd}; write={w}; errors={errs}")
+    def query_float(self,cmd,timeout_ms=5000):
+        q=safe_query(self.inst,cmd,timeout_ms=timeout_ms); errs=drain_errors(self.inst)
+        if not q["ok"] or not _clean_error_queue(errs):raise RuntimeError(f"N9021B query failed: {cmd}; query={q}; errors={errs}")
+        return float(q["response"])
+    def close(self):close_opened(self.opened)
+@dataclass
+class N9021BCaptureResult:
+    complex_iq:np.ndarray; sample_rate_sps:float; digital_if_bw_hz:float; measurement_time_s:float; aperture_s:float; metadata:np.ndarray; transfer_s:float; connection:dict[str,Any]
+def configure_waveform_capture(session,*,center_frequency_hz,sample_rate_sps,capture_time_s,mechanical_attenuation_db,preamplifier_enabled=False,if_path_auto=True):
+    commands=[":INSTrument:SELect BASIC",":CONFigure:WAVeform:NDEFault",":SENSe:IFPath:AUTO ON" if if_path_auto else ":SENSe:IFPath:AUTO OFF",f":SENSe:FREQuency:CENTer {float(center_frequency_hz):.12g}",f":SENSe:WAVeform:SRATe {float(sample_rate_sps):.12g}",f":SENSe:WAVeform:SWEep:TIME {float(capture_time_s):.12g}",f"SENSe:POWer:RF:ATTenuation {float(mechanical_attenuation_db):.12g}","SENSe:POWer:RF:GAIN:STATe ON" if preamplifier_enabled else "SENSe:POWer:RF:GAIN:STATe OFF","INITiate:CONTinuous OFF"]
+    for cmd in commands:session.write_clean(cmd)
+def trigger_waveform_acquisition(session,*,acquisition_timeout_ms=30000):
+    q=safe_query(session.inst,"INITiate:IMMediate;*OPC?",timeout_ms=int(acquisition_timeout_ms)); errs=drain_errors(session.inst)
+    if not q["ok"] or str(q.get("response","")).strip()!="1" or not _clean_error_queue(errs):
+        raise RuntimeError(f"N9021B acquisition failed: {q}; errors={errs}")
+
+def fetch_waveform_iq(session,*,binary_timeout_ms=60000):
+    cfg=load_verified_config()["waveform_iq"]
+    session.write_clean("FORMat:DATA ASCii"); m=safe_query(session.inst,str(cfg["metadata_query"]),timeout_ms=10000); errs=drain_errors(session.inst)
+    if not m["ok"] or not _clean_error_queue(errs):raise RuntimeError(f"N9021B Waveform1 metadata failed: {m}; errors={errs}")
+    meta=np.fromstring(str(m["response"]).replace("\r","").replace("\n",""),sep=",",dtype=np.float64)
+    session.write_clean("FORMat:DATA REAL,32"); session.write_clean("FORMat:BORDer NORMal"); old=getattr(session.inst,"timeout",None); t0=time.perf_counter()
+    try:
+        if old is not None:session.inst.timeout=int(binary_timeout_ms)
+        raw=session.inst.query_binary_values(str(cfg["iq_query"]),datatype="f",is_big_endian=bool(cfg["is_big_endian"]),container=np.array,expect_termination=True)
+    finally:
+        if old is not None:session.inst.timeout=old
+    transfer=float(time.perf_counter()-t0); errs=drain_errors(session.inst)
+    if not _clean_error_queue(errs):raise RuntimeError(f"N9021B binary IQ errors: {errs}")
+    raw=np.asarray(raw,dtype=np.float32)
+    if raw.size%2:raise RuntimeError(f"N9021B Waveform0 float count must be even, got {raw.size}")
+    z=raw[0::2].astype(np.float64)+1j*raw[1::2].astype(np.float64)
+    fs=session.query_float(":SENSe:WAVeform:SRATe?"); bw=session.query_float(":SENSe:WAVeform:DIF:BANDwidth?"); ts=session.query_float(":SENSe:WAVeform:SWEep:TIME?"); aperture=session.query_float(":SENSe:WAVeform:APERture?")
+    expected=int(round(fs*ts))+1
+    if z.size!=expected:raise RuntimeError(f"N9021B IQ geometry mismatch: got {z.size}, expected {expected}")
+    if meta.size>=4 and int(round(meta[3]))!=z.size:raise RuntimeError(f"N9021B Waveform1 points {meta[3]} != Waveform0 points {z.size}")
+    return N9021BCaptureResult(z,float(fs),float(bw),float(ts),float(aperture),meta,transfer,dict(session.selection))
+
+def acquire_waveform_iq(session,*,acquisition_timeout_ms=30000,binary_timeout_ms=60000):
+    trigger_waveform_acquisition(session,acquisition_timeout_ms=acquisition_timeout_ms)
+    return fetch_waveform_iq(session,binary_timeout_ms=binary_timeout_ms)
+
+def save_capture(result,output_dir):
+    output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True); npz=output_dir/"n9021b_iq_capture.npz"
+    np.savez_compressed(npz,complex_iq=result.complex_iq,sample_rate_sps=result.sample_rate_sps,digital_if_bw_hz=result.digital_if_bw_hz,measurement_time_s=result.measurement_time_s,aperture_s=result.aperture_s,metadata=result.metadata)
+    meta={"file":str(npz),"complex_points":int(result.complex_iq.size),"sample_rate_sps":float(result.sample_rate_sps),"digital_if_bw_hz":float(result.digital_if_bw_hz),"measurement_time_s":float(result.measurement_time_s),"aperture_s":float(result.aperture_s),"transfer_s":float(result.transfer_s),"rms_v":float(np.sqrt(np.mean(np.abs(result.complex_iq)**2))),"peak_v":float(np.max(np.abs(result.complex_iq))),"connection":result.connection}
+    (output_dir/"n9021b_iq_capture.json").write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding="utf-8"); return meta
+
+
+def configure_spectrum_trace(
+    session: N9021BSession,
+    *,
+    center_frequency_hz: float = 13.56e6,
+    span_hz: float = 100.0e3,
+    rbw_hz: float = 3.0e3,
+    mechanical_attenuation_db: float = 20.0,
+    preamplifier_enabled: bool = False,
+) -> None:
+    """Configure the N9021B SA path while RF may still be OFF."""
+    commands=[
+        ":INSTrument:SELect SA",
+        f":SENSe:FREQuency:CENTer {float(center_frequency_hz):.12g}",
+        f":SENSe:FREQuency:SPAN {float(span_hz):.12g}",
+        f":SENSe:BANDwidth:RESolution {float(rbw_hz):.12g}",
+        f":SENSe:POWer:RF:ATTenuation {float(mechanical_attenuation_db):.12g}",
+        "SENSe:POWer:RF:GAIN:STATe ON" if preamplifier_enabled else "SENSe:POWer:RF:GAIN:STATe OFF",
+        "INITiate:CONTinuous OFF",
+        "FORMat:DATA ASCii",
+    ]
+    for cmd in commands:
+        session.write_clean(cmd, timeout_ms=5000)
+
+
+def acquire_configured_spectrum_trace(
+    session: N9021BSession,
+    *,
+    center_frequency_hz: float = 13.56e6,
+    span_hz: float = 100.0e3,
+    acquisition_timeout_ms: int = 5000,
+    drain_error_queue: bool = False,
+) -> dict[str, Any]:
+    """Acquire one already-configured SA trace with bounded I/O latency.
+
+    The live Step14 RF-hold path deliberately disables error-queue draining here;
+    RF safety must never depend on a potentially blocking SYSTem:ERRor? query.
+    """
+    timeout_ms=int(acquisition_timeout_ms)
+    q=safe_query(session.inst,"INITiate:IMMediate;*OPC?",timeout_ms=timeout_ms)
+    if not q["ok"] or str(q.get("response","")).strip()!="1":
+        raise RuntimeError(f"N9021B SA acquisition failed: {q}")
+    tr=safe_query(session.inst,"TRACe:DATA? TRACE1",timeout_ms=timeout_ms)
+    if not tr["ok"]:
+        raise RuntimeError(f"N9021B SA trace failed: {tr}")
+    if drain_error_queue:
+        errs=drain_errors(session.inst,timeout_ms=min(timeout_ms,2000))
+        if not _clean_error_queue(errs):
+            raise RuntimeError(f"N9021B SA error queue not clean: {errs}")
+    values=np.fromstring(str(tr["response"]).replace("\r","").replace("\n",""),sep=",",dtype=np.float64)
+    if values.size<101:
+        raise RuntimeError(f"N9021B SA trace point count too small: {values.size}")
+    freq=np.linspace(float(center_frequency_hz)-float(span_hz)/2.0,float(center_frequency_hz)+float(span_hz)/2.0,values.size)
+    i=int(np.nanargmax(values))
+    return {"points":int(values.size),"peak_dbm":float(values[i]),"peak_frequency_hz":float(freq[i]),"trace_median_dbm":float(np.nanmedian(values)),"frequency_hz":freq,"trace_dbm":values}
+
+
+def capture_spectrum_trace(
+    session: N9021BSession,
+    *,
+    center_frequency_hz: float = 13.56e6,
+    span_hz: float = 100.0e3,
+    rbw_hz: float = 3.0e3,
+    mechanical_attenuation_db: float = 20.0,
+    preamplifier_enabled: bool = False,
+    acquisition_timeout_ms: int = 20000,
+) -> dict[str, Any]:
+    """N9021B normal single SA trace."""
+    configure_spectrum_trace(
+        session,
+        center_frequency_hz=center_frequency_hz,
+        span_hz=span_hz,
+        rbw_hz=rbw_hz,
+        mechanical_attenuation_db=mechanical_attenuation_db,
+        preamplifier_enabled=preamplifier_enabled,
+    )
+    return acquire_configured_spectrum_trace(
+        session,
+        center_frequency_hz=center_frequency_hz,
+        span_hz=span_hz,
+        acquisition_timeout_ms=acquisition_timeout_ms,
+        drain_error_queue=True,
+    )
+

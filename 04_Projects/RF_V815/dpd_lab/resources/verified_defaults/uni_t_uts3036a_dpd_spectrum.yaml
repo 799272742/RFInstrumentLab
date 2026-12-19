@@ -1,0 +1,69 @@
+# UNI-T UTS3036A 面向DPD的宽带谐波与重复扫频配置（谐波测量任务/4C）。
+uni_t_uts3036a_dpd_spectrum:
+  # 整个DPD频谱评价都以13.56 MHz为基波。
+  carrier_frequency_hz: 13.56e6
+  harmonic_orders: [1, 2, 3, 4, 5]
+
+  # 本模块只读频谱仪并采集Trace，不控制N5171B，也不会自动打开RF。
+  # 当前默认值只适用于N5171B直接输出约-11 dBm的低功率验证链路。
+  low_power_only: true
+  external_source_controlled_manually: true
+
+  common:
+    reference_level_dbm: 0.0
+    input_attenuation_mode: "MANUAL"
+    input_attenuation_db: 10.0
+    preamplifier_enabled: false
+    vbw_mode: "AUTO"
+    vbw_hz: null
+    sweep_points: 1001
+    trace_name: "TRACE1"
+    trace_type: "WRITE"
+    transfer_format: "ASCII"
+    restore_instrument_settings: true
+    resume_continuous_sweep_after_capture: true
+    error_query: DISABLED
+    maximum_error_reads: 20
+
+  harmonic_measurement:
+    # 先做1～75 MHz宽带总览，用于观察基波、2～5次谐波和其他杂散。
+    overview:
+      start_frequency_hz: 1.0e6
+      stop_frequency_hz: 75.0e6
+      rbw_hz: 30.0e3
+      marker_search_half_span_hz: 300.0e3
+      save_raw_text: true
+      save_csv: true
+      save_png: true
+
+    # 再逐个把1～5次谐波移到屏幕中心进行精细扫频。
+    # 宽带总览负责“看全局”，逐谐波精扫负责“准确读幅度并计算dBc”。
+    precision:
+      span_hz: 1.0e6
+      rbw_hz: 10.0e3
+      marker_search_half_span_hz: 100.0e3
+      save_raw_text: true
+      save_csv: true
+      save_each_png: true
+
+    save_summary_csv: true
+    save_summary_yaml: true
+    save_summary_png: true
+    notes: "谐波测量任务：宽带总览＋1～5次谐波逐频点精扫；不控制外部RF源。"
+
+  stability_measurement:
+    # 载波附近重复单次扫频，用于评估频率和功率读数的短时稳定性。
+    center_frequency_hz: 13.56e6
+    span_hz: 1.0e6
+    rbw_hz: 10.0e3
+    marker_search_half_span_hz: 100.0e3
+    repeat_count: 10
+    interval_s: 0.2
+    save_each_raw_text: false
+    save_trace_matrix_csv: true
+    save_trace_matrix_npz: true
+    save_metrics_csv: true
+    save_summary_yaml: true
+    save_overlay_png: true
+    save_series_png: true
+    notes: "稳定性测量任务：连续10次单次扫频，统计载波频率和功率稳定性。"

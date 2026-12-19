@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+射频电源自动阻抗匹配器：串口控制 + 数据采集 + 负载阻抗/反射系数反推
+
+功能概述
+--------
+1. 通过 RS485/USB 串口与匹配器通讯（115200, 8N1）
+2. 按协议发送自动匹配 / 停止匹配 / 手动设置 / 预设值设置指令
+3. 读取匹配器每 0.2 s 返回的数据帧
+4. 从“源端导纳 + 当前 C1/C2 + 已知固定器件参数”反推出负载端 ZL 和 Gamma
+5. 将“每次匹配完成后的稳定结果”保存为 CSV，一行对应一次数据集样本
+
+重要说明
+--------
+1. 本脚本严格依据你提供的协议文档和电路拓扑写成。
+2. 协议中没有给出“电压幅值 / 电流幅值 / 相位差”的工程量换算系数，
+   因此脚本默认将它们保存为 raw 原始计数，不强行解释为 V/A/deg。
+3. 负载阻抗 ZL 与反射系数 Gamma 的反推，不依赖上述幅值字段，
+   只依赖：源端导纳、C1、C2、固定 L1/L2/C3、工作频率。
+4. 频率补偿字段的单位在协议中未明确。如果你始终工作在 13.56 MHz，
+   直接保持补偿为 0 即可；脚本内部用于计算 ZL 的频率可单独指定。
+
+电路拓扑（按你上传的原理图）
+-----------------------------
+源端节点看到两条支路并联：
+- 支路1：C2 串联 L2 接地
+- 支路2：C1 串联 L1，再接到负载端；负载端为 ZL 与 C3 并联接地
+
+因此：
+Y_in = 1/Z_shunt + 1/(Z_series + Z_right)
+Z_shunt = Z_C2 + Z_L2
+Z_series = Z_C1 + Z_L1
+Z_right = (ZL // Z_C3)
+
+已知 Y_in 后，可反推：
+Y_branch = Y_in - 1/Z_shunt
+Z_right = 1/Y_branch - Z_series
+Y_load = 1/Z_right - 1/Z_C3
+ZL = 1/Y_load
+Gamma_L = (ZL - Z0) / (ZL + Z0)
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Deque, Dict, List, Optional
+
+import serial
+from serial.tools import list_ports
+
+
+# =========================
+# 基础数据结构
+# =========================
+
+@dataclass
+class MatcherConfig:
+    port: str = "COM10"
+    baudrate: int = 115200
+    timeout: float = 0.5
+
+    # 计算负载阻抗时使用的电路参数
+    freq_hz: float = 13.56e6
+    z0_ohm: float = 50.0
+    l1_h: float = 0.83e-6
+    l2_h: float = 0.10e-6
+    c3_f: float = 150e-12
+
+    # 匹配完成判据
+    stable_frames: int = 5          # 连续多少帧稳定才认为一次匹配结束
+    c_tol_pf: float = 0.2           # C1/C2 稳定容差（pF）
+    gamma_src_threshold: float = 0.10  # 源端 |Gamma| 阈值。1%反射功率对应 |Gamma| < 0.1
+
+    # 采样/保存
+    csv_path: str = "matcher_dataset.csv"
+    print_every_frame: bool = False
+
+
+@dataclass
+class FrameData:
+    # 原始协议字段
+    timestamp: str
+    counter_rx: int
+    mode: int
+    mode_dup: int
+    match_enable: int
+    y_real_s: float
+    y_imag_s: float
+    c1_pf: float
+    c2_pf: float
+    v_amp_raw: int
+    i_amp_raw: int
+    phase_raw: int
+    counter_tx_low: int
+    counter_tx_high: int
+
+    # 派生字段
+    zin_real_ohm: float
+    zin_imag_ohm: float
+    gamma_src_real: float
+    gamma_src_imag: float
+    gamma_src_abs: float
+    gamma_src_deg: float
+
+    zl_real_ohm: float
+    zl_imag_ohm: float
+    gamma_load_real: float
+    gamma_load_imag: float
+    gamma_load_abs: float
+    gamma_load_deg: float
+
+    # 一些辅助状态
+    solve_ok: int
+    note: str
+
+
+# =========================
+# 小工具函数
+# =========================
+
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def int16_from_lo_hi(lo: int, hi: int) -> int:
+    """低字节在前，小端；按有符号 16 位解释。"""
+    value = (hi << 8) | lo
+    if value >= 0x8000:
+        value -= 0x10000
+    return value
+
+
+def uint16_from_lo_hi(lo: int, hi: int) -> int:
+    return (hi << 8) | lo
+
+
+def int32_from_4bytes(b0: int, b1: int, b2: int, b3: int) -> int:
+    value = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+    if value >= 0x80000000:
+        value -= 0x100000000
+    return value
+
+
+def uint32_from_4bytes(b0: int, b1: int, b2: int, b3: int) -> int:
+    return (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+
+
+def split_u16_le(value: int) -> List[int]:
+    value = int(value) & 0xFFFF
+    return [value & 0xFF, (value >> 8) & 0xFF]
+
+
+def split_i32_le(value: int) -> List[int]:
+    value = int(value) & 0xFFFFFFFF
+    return [
+        value & 0xFF,
+        (value >> 8) & 0xFF,
+        (value >> 16) & 0xFF,
+        (value >> 24) & 0xFF,
+    ]
+
+
+def list_serial_ports() -> List[str]:
+    return [p.device for p in list_ports.comports()]
+
+
+def complex_to_deg(z: complex) -> float:
+    return math.degrees(math.atan2(z.imag, z.real))
+
+
+# =========================
+# 阻抗/反射系数计算
+# =========================
+
+def z_cap(c_f: float, w: float) -> complex:
+    if c_f <= 0:
+        raise ValueError("电容值必须为正")
+    return 1 / (1j * w * c_f)
+
+
+def z_ind(l_h: float, w: float) -> complex:
+    return 1j * w * l_h
+
+
+def solve_load_from_yin(
+    yin: complex,
+    c1_pf: float,
+    c2_pf: float,
+    freq_hz: float,
+    l1_h: float,
+    l2_h: float,
+    c3_f: float,
+    z0_ohm: float,
+) -> Dict[str, complex | float | bool | str]:
+    """
+    根据源端导纳 Yin 与当前 C1/C2 反推出负载阻抗 ZL 和负载反射系数。
+    """
+    try:
+        w = 2 * math.pi * freq_hz
+        c1_f = c1_pf * 1e-12
+        c2_f = c2_pf * 1e-12
+
+        z_shunt = z_cap(c2_f, w) + z_ind(l2_h, w)      # C2 串联 L2 接地支路
+        z_series = z_cap(c1_f, w) + z_ind(l1_h, w)     # C1 串联 L1 串到负载端
+        y_c3 = 1 / z_cap(c3_f, w)                      # C3 是负载端并联支路
+
+        y_branch_to_right = yin - (1 / z_shunt)
+        if abs(y_branch_to_right) < 1e-15:
+            raise ZeroDivisionError("右侧分支导纳过小，无法求逆")
+
+        z_right = (1 / y_branch_to_right) - z_series
+        if abs(z_right) < 1e-15:
+            raise ZeroDivisionError("z_right 过小，无法继续反推")
+
+        y_load = (1 / z_right) - y_c3
+        if abs(y_load) < 1e-15:
+            raise ZeroDivisionError("y_load 过小，无法得到 ZL")
+
+        z_load = 1 / y_load
+        gamma_load = (z_load - z0_ohm) / (z_load + z0_ohm)
+
+        zin = 1 / yin if abs(yin) > 1e-15 else complex(float("inf"), float("inf"))
+        gamma_src = (zin - z0_ohm) / (zin + z0_ohm) if zin != complex(float("inf"), float("inf")) else complex(float("nan"), float("nan"))
+
+        return {
+            "ok": True,
+            "note": "",
+            "z_load": z_load,
+            "gamma_load": gamma_load,
+            "zin": zin,
+            "gamma_src": gamma_src,
+        }
+    except Exception as e:
+        zin = 1 / yin if abs(yin) > 1e-15 else complex(float("inf"), float("inf"))
+        gamma_src = (zin - z0_ohm) / (zin + z0_ohm) if zin != complex(float("inf"), float("inf")) else complex(float("nan"), float("nan"))
+        return {
+            "ok": False,
+            "note": f"求解失败: {e}",
+            "z_load": complex(float("nan"), float("nan")),
+            "gamma_load": complex(float("nan"), float("nan")),
+            "zin": zin,
+            "gamma_src": gamma_src,
+        }
+
+
+# =========================
+# 协议读写
+# =========================
+
+class MatcherProtocol:
+    def __init__(self, cfg: MatcherConfig):
+        self.cfg = cfg
+        self.ser: Optional[serial.Serial] = None
+        self.tx_counter = 0
+
+    def open(self) -> None:
+        self.ser = serial.Serial(
+            port=self.cfg.port,
+            baudrate=self.cfg.baudrate,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+            timeout=self.cfg.timeout,
+        )
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
+        print(f"[INFO] 已打开串口: {self.cfg.port}, {self.cfg.baudrate} 8N1")
+
+    def close(self) -> None:
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+            print("[INFO] 串口已关闭")
+
+    def _send_payload16(self, payload16: List[int]) -> None:
+        if self.ser is None:
+            raise RuntimeError("串口未打开")
+        if len(payload16) != 16:
+            raise ValueError("payload16 长度必须为 16")
+        frame = bytes([0x55, 0xAA] + payload16)
+        self.ser.write(frame)
+        self.ser.flush()
+
+    def send_command(
+        self,
+        auto_mode: bool = True,
+        match_enable: bool = False,
+        preset_mode: bool = False,
+        manual_c1_pf: float = 150.0,
+        manual_c2_pf: float = 500.0,
+        preset_c1_pf: float = 150.0,
+        preset_c2_pf: float = 500.0,
+        freq_comp_raw: int = 0,
+    ) -> None:
+        """
+        发送 16 字节上位机数据帧。
+
+        注：协议没有明确“频率补偿”的工程量单位，这里直接保留 raw 32 位整数接口。
+        若你固定使用 13.56 MHz，令 freq_comp_raw=0 即可。
+        """
+        self.tx_counter = (self.tx_counter + 1) & 0xFF
+
+        m_c1 = int(round(manual_c1_pf * 10))
+        m_c2 = int(round(manual_c2_pf * 10))
+        p_c1 = int(round(preset_c1_pf * 10))
+        p_c2 = int(round(preset_c2_pf * 10))
+
+        payload = [0] * 16
+        payload[0] = self.tx_counter
+        payload[1] = 0x00 if auto_mode else 0x01
+        payload[2] = 0x01 if match_enable else 0x00
+        payload[3] = 0x01 if preset_mode else 0x00
+        payload[4:6] = split_u16_le(m_c1)
+        payload[6:8] = split_u16_le(m_c2)
+        payload[8:10] = split_u16_le(p_c1)
+        payload[10:12] = split_u16_le(p_c2)
+        payload[12:16] = split_i32_le(freq_comp_raw)
+
+        self._send_payload16(payload)
+
+    def send_auto_start(self) -> None:
+        self.send_command(auto_mode=True, match_enable=True, preset_mode=False)
+        print("[TX] 已发送：自动匹配开始")
+
+    def send_stop(self) -> None:
+        self.send_command(auto_mode=True, match_enable=False, preset_mode=False)
+        print("[TX] 已发送：停止匹配")
+
+    def send_manual(self, c1_pf: float, c2_pf: float) -> None:
+        self.send_command(
+            auto_mode=False,
+            match_enable=False,
+            preset_mode=False,
+            manual_c1_pf=c1_pf,
+            manual_c2_pf=c2_pf,
+        )
+        print(f"[TX] 已发送：手动设置 C1={c1_pf:.1f} pF, C2={c2_pf:.1f} pF")
+
+    def send_preset(self, c1_pf: float, c2_pf: float) -> None:
+        self.send_command(
+            auto_mode=True,
+            match_enable=False,
+            preset_mode=True,
+            preset_c1_pf=c1_pf,
+            preset_c2_pf=c2_pf,
+        )
+        print(f"[TX] 已发送：预设值 C1={c1_pf:.1f} pF, C2={c2_pf:.1f} pF（设备需重启生效）")
+
+    def read_one_frame(self) -> Optional[FrameData]:
+        """
+        同步到帧头 0x55AB，然后读取 25 字节 payload。
+        总帧长 = 2 + 25 = 27 字节，最后一个 payload 字节固定为 0x1E。
+        """
+        if self.ser is None:
+            raise RuntimeError("串口未打开")
+
+        # 同步帧头
+        while True:
+            b = self.ser.read(1)
+            if not b:
+                return None
+            if b[0] != 0x55:
+                continue
+            b2 = self.ser.read(1)
+            if not b2:
+                return None
+            if b2[0] == 0xAB:
+                break
+
+        payload = self.ser.read(25)
+        if len(payload) != 25:
+            return None
+        if payload[-1] != 0x1E:
+            # 帧尾不对，丢弃
+            return None
+
+        raw = list(payload)
+
+        counter_rx = raw[0]
+        mode = raw[1]
+        mode_dup = raw[2]
+        match_enable = raw[3]
+
+        y_real_raw = uint16_from_lo_hi(raw[4], raw[5])
+        y_imag_raw = int16_from_lo_hi(raw[6], raw[7])
+        c1_raw = uint16_from_lo_hi(raw[8], raw[9])
+        c2_raw = uint16_from_lo_hi(raw[10], raw[11])
+        v_amp_raw = uint32_from_4bytes(raw[12], raw[13], raw[14], raw[15])
+        i_amp_raw = uint32_from_4bytes(raw[16], raw[17], raw[18], raw[19])
+        phase_raw = int16_from_lo_hi(raw[20], raw[21])
+        counter_tx_low = raw[22]
+        counter_tx_high = raw[23]
+
+        y_real_s = y_real_raw / 10000.0
+        y_imag_s = y_imag_raw / 10000.0
+        c1_pf = c1_raw / 10.0
+        c2_pf = c2_raw / 10.0
+        yin = complex(y_real_s, y_imag_s)
+
+        solved = solve_load_from_yin(
+            yin=yin,
+            c1_pf=c1_pf,
+            c2_pf=c2_pf,
+            freq_hz=self.cfg.freq_hz,
+            l1_h=self.cfg.l1_h,
+            l2_h=self.cfg.l2_h,
+            c3_f=self.cfg.c3_f,
+            z0_ohm=self.cfg.z0_ohm,
+        )
+
+        zin = solved["zin"]
+        gamma_src = solved["gamma_src"]
+        z_load = solved["z_load"]
+        gamma_load = solved["gamma_load"]
+
+        frame = FrameData(
+            timestamp=now_str(),
+            counter_rx=counter_rx,
+            mode=mode,
+            mode_dup=mode_dup,
+            match_enable=match_enable,
+            y_real_s=y_real_s,
+            y_imag_s=y_imag_s,
+            c1_pf=c1_pf,
+            c2_pf=c2_pf,
+            v_amp_raw=v_amp_raw,
+            i_amp_raw=i_amp_raw,
+            phase_raw=phase_raw,
+            counter_tx_low=counter_tx_low,
+            counter_tx_high=counter_tx_high,
+            zin_real_ohm=float(zin.real),
+            zin_imag_ohm=float(zin.imag),
+            gamma_src_real=float(gamma_src.real),
+            gamma_src_imag=float(gamma_src.imag),
+            gamma_src_abs=float(abs(gamma_src)),
+            gamma_src_deg=float(complex_to_deg(gamma_src)),
+            zl_real_ohm=float(z_load.real),
+            zl_imag_ohm=float(z_load.imag),
+            gamma_load_real=float(gamma_load.real),
+            gamma_load_imag=float(gamma_load.imag),
+            gamma_load_abs=float(abs(gamma_load)),
+            gamma_load_deg=float(complex_to_deg(gamma_load)),
+            solve_ok=1 if solved["ok"] else 0,
+            note=str(solved["note"]),
+        )
+        return frame
+
+
+# =========================
+# CSV 保存
+# =========================
+
+CSV_COLUMNS = [
+    "timestamp",
+    "counter_rx",
+    "mode",
+    "mode_dup",
+    "match_enable",
+    "y_real_s",
+    "y_imag_s",
+    "c1_pf",
+    "c2_pf",
+    "v_amp_raw",
+    "i_amp_raw",
+    "phase_raw",
+    "counter_tx_low",
+    "counter_tx_high",
+    "zin_real_ohm",
+    "zin_imag_ohm",
+    "gamma_src_real",
+    "gamma_src_imag",
+    "gamma_src_abs",
+    "gamma_src_deg",
+    "zl_real_ohm",
+    "zl_imag_ohm",
+    "gamma_load_real",
+    "gamma_load_imag",
+    "gamma_load_abs",
+    "gamma_load_deg",
+    "solve_ok",
+    "note",
+]
+
+
+def ensure_csv_header(csv_path: Path) -> None:
+    if not csv_path.exists():
+        with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+            writer.writeheader()
+
+
+def append_csv(csv_path: Path, row: FrameData) -> None:
+    ensure_csv_header(csv_path)
+    with csv_path.open("a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        writer.writerow(asdict(row))
+
+
+# =========================
+# 匹配完成判定
+# =========================
+
+def is_stable_window(window: Deque[FrameData], cfg: MatcherConfig) -> bool:
+    if len(window) < cfg.stable_frames:
+        return False
+
+    frames = list(window)[-cfg.stable_frames:]
+
+    # 1) 需要都能成功求解
+    if not all(fr.solve_ok == 1 for fr in frames):
+        return False
+
+    # 2) 源端反射足够小，作为“已经基本匹配完成”的判据
+    if not all(fr.gamma_src_abs <= cfg.gamma_src_threshold for fr in frames):
+        return False
+
+    # 3) C1/C2 已经稳定
+    c1_vals = [fr.c1_pf for fr in frames]
+    c2_vals = [fr.c2_pf for fr in frames]
+    if max(c1_vals) - min(c1_vals) > cfg.c_tol_pf:
+        return False
+    if max(c2_vals) - min(c2_vals) > cfg.c_tol_pf:
+        return False
+
+    return True
+
+
+def median_frame(window: Deque[FrameData], stable_frames: int) -> FrameData:
+    """
+    在稳定窗口中取“中间那一帧”，避免首尾过渡抖动。
+    """
+    frames = list(window)[-stable_frames:]
+    mid = len(frames) // 2
+    return frames[mid]
+
+
+# =========================
+# 主流程：单次自动匹配并保存一行
+# =========================
+
+def capture_one_auto_match(mp: MatcherProtocol, cfg: MatcherConfig) -> Optional[FrameData]:
+    window: Deque[FrameData] = deque(maxlen=max(cfg.stable_frames, 10))
+
+    mp.send_auto_start()
+    t0 = time.time()
+    print("[INFO] 正在等待匹配完成并稳定...")
+
+    while True:
+        fr = mp.read_one_frame()
+        if fr is None:
+            # 超时继续等
+            continue
+
+        window.append(fr)
+
+        if cfg.print_every_frame:
+            print(
+                f"[RX] Y={fr.y_real_s:+.6f}{fr.y_imag_s:+.6f}j S | "
+                f"Zin={fr.zin_real_ohm:+.3f}{fr.zin_imag_ohm:+.3f}j Ω | "
+                f"C1={fr.c1_pf:.1f} pF | C2={fr.c2_pf:.1f} pF | "
+                f"|Γsrc|={fr.gamma_src_abs:.4f} | "
+                f"ZL={fr.zl_real_ohm:+.3f}{fr.zl_imag_ohm:+.3f}j Ω"
+            )
+
+        if is_stable_window(window, cfg):
+            picked = median_frame(window, cfg.stable_frames)
+            append_csv(Path(cfg.csv_path), picked)
+            print("[OK] 已捕获一次匹配完成数据，并写入 CSV：")
+            print(
+                f"     ZL = {picked.zl_real_ohm:.4f} {picked.zl_imag_ohm:+.4f}j Ω, "
+                f"Gamma_L = {picked.gamma_load_real:+.4f} {picked.gamma_load_imag:+.4f}j, "
+                f"|Gamma_L| = {picked.gamma_load_abs:.4f}, "
+                f"∠Gamma_L = {picked.gamma_load_deg:.2f}°"
+            )
+            mp.send_stop()
+            return picked
+
+        if time.time() - t0 > 120:
+            print("[WARN] 等待 120 s 仍未达到稳定判据，本次未保存。")
+            mp.send_stop()
+            return None
+
+
+# =========================
+# 命令行界面
+# =========================
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="射频自动匹配器串口采集脚本")
+    p.add_argument("--port", type=str, default="COM10", help="串口号，例如 COM10")
+    p.add_argument("--baudrate", type=int, default=115200, help="波特率，默认 115200")
+    p.add_argument("--csv", type=str, default="matcher_dataset.csv", help="输出 CSV 文件路径")
+    p.add_argument("--freq", type=float, default=13.56e6, help="用于反推 ZL 的工作频率，单位 Hz")
+    p.add_argument("--z0", type=float, default=50.0, help="参考阻抗，默认 50 Ω")
+    p.add_argument("--l1", type=float, default=0.83e-6, help="L1，单位 H")
+    p.add_argument("--l2", type=float, default=0.10e-6, help="L2，单位 H")
+    p.add_argument("--c3", type=float, default=150e-12, help="C3，单位 F")
+    p.add_argument("--stable-frames", type=int, default=5, help="稳定判定所需连续帧数")
+    p.add_argument("--gamma-src-th", type=float, default=0.10, help="源端 |Gamma| 阈值")
+    p.add_argument("--c-tol-pf", type=float, default=0.2, help="C1/C2 稳定容差，单位 pF")
+    p.add_argument("--print-every-frame", action="store_true", help="打印每一帧数据")
+    p.add_argument("--list-ports", action="store_true", help="列出本机串口后退出")
+    return p
+
+
+def interactive_loop(mp: MatcherProtocol, cfg: MatcherConfig) -> None:
+    print("\n========== 交互说明 ==========")
+    print("1) 输入 a      : 自动匹配一次，完成后保存 1 行 CSV")
+    print("2) 输入 m c1 c2: 手动设置 C1/C2，例如 m 206 437")
+    print("3) 输入 p c1 c2: 设置预设值，例如 p 206 437")
+    print("4) 输入 s      : 停止匹配")
+    print("5) 输入 q      : 退出")
+    print("==============================\n")
+
+    while True:
+        cmd = input("请输入命令 > ").strip()
+        if not cmd:
+            continue
+
+        parts = cmd.split()
+        op = parts[0].lower()
+
+        try:
+            if op == "q":
+                mp.send_stop()
+                break
+            elif op == "a":
+                capture_one_auto_match(mp, cfg)
+            elif op == "s":
+                mp.send_stop()
+            elif op == "m":
+                if len(parts) != 3:
+                    print("[ERR] 手动命令格式：m C1 C2")
+                    continue
+                c1 = float(parts[1])
+                c2 = float(parts[2])
+                mp.send_manual(c1, c2)
+            elif op == "p":
+                if len(parts) != 3:
+                    print("[ERR] 预设命令格式：p C1 C2")
+                    continue
+                c1 = float(parts[1])
+                c2 = float(parts[2])
+                mp.send_preset(c1, c2)
+            else:
+                print("[ERR] 未知命令")
+        except KeyboardInterrupt:
+            print("\n[INFO] 用户中断")
+            mp.send_stop()
+            break
+        except Exception as e:
+            print(f"[ERR] {e}")
+
+
+def main() -> None:
+    parser = build_argparser()
+    args = parser.parse_args()
+
+    if args.list_ports:
+        ports = list_serial_ports()
+        if ports:
+            print("可用串口：")
+            for p in ports:
+                print("  -", p)
+        else:
+            print("未检测到串口")
+        return
+
+    cfg = MatcherConfig(
+        port=args.port,
+        baudrate=args.baudrate,
+        freq_hz=args.freq,
+        z0_ohm=args.z0,
+        l1_h=args.l1,
+        l2_h=args.l2,
+        c3_f=args.c3,
+        stable_frames=args.stable_frames,
+        gamma_src_threshold=args.gamma_src_th,
+        c_tol_pf=args.c_tol_pf,
+        csv_path=args.csv,
+        print_every_frame=args.print_every_frame,
+    )
+
+    mp = MatcherProtocol(cfg)
+    try:
+        mp.open()
+        interactive_loop(mp, cfg)
+    finally:
+        mp.close()
+
+
+if __name__ == "__main__":
+    main()

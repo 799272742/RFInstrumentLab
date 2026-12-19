@@ -1,0 +1,45 @@
+record_id: main_chain_step01_to_step09_individual_hardware_results_20260725
+project_version: V8.1.2
+status: mapped_from_individual_verified_runs
+fixed_chain: VXG→黑色2.4 mm线→粉色细线→S0；A口UTS3036A；B口UPO2104HD CH3；功放断开
+automated_live_workflow_rerun_required: true
+note: V8.1.1自动编排于2026-07-25完成Step01～Step03真机验证；Step04在创建过长日志路径时停止，未进入Step04仪器控制。V8.1.2已修复路径问题，应从Step04继续。
+steps:
+- step_id: step01
+  task: iq_upload
+  status: passed
+  quality: 波形上传、选择、删除成功；Signal与RF保持关闭。
+- step_id: step02
+  task: unique_iq_alignment
+  status: passed
+  quality: 3/3，最低相关系数约0.998，最差NMSE约-24 dB。
+- step_id: step03
+  task: full_regression
+  status: passed
+  quality: 短记录通过；RAW 500K为500000点、20个25K块、无效WORD比例0、主频误差58.5 Hz。
+- step_id: step04
+  task: multi_power_cw
+  status: passed
+  quality: -25 dBm单点，UTS=-28.730 dBm，RF最终关闭。
+- step_id: step05
+  task: three_instrument_cw
+  status: passed
+  quality: UTS=-23.764 dBm，UPO=-23.213 dBm，支路修正后偏差0.026 dB。
+- step_id: step06
+  task: unique_iq_acceptance
+  status: passed
+  quality: 3/3，最低相关0.99803，最差NMSE=-24.046 dB，最差EVM=6.289%。
+- step_id: step07
+  task: three_power_points
+  status: passed
+  quality: 推荐UPO加性校正-0.047 dB，修正残差峰峰值0.134 dB。
+- step_id: step08
+  task: periodic_alignment
+  status: passed
+  quality: 10/10，最低相关0.997995，最差NMSE=-23.974 dB，最差EVM=6.342%。
+- step_id: step09
+  task: unique_alignment
+  status: passed
+  quality: 10/10，最低相关0.996552，最差NMSE=-21.621 dB，最差EVM=8.326%；最差帧跨越4096点循环边界。
+automated_live_workflow_status: step01_to_step03_passed_step04_stopped_before_instrument_io
+recommended_resume_from_step: step04

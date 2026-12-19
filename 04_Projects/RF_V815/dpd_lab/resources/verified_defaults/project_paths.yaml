@@ -1,0 +1,15 @@
+project:
+  results_root: "results"
+
+results:
+  raw: "results/raw"
+  processed: "results/processed"
+  figures: "results/figures"
+  logs: "results/logs"
+  metadata: "results/metadata"
+  calibration: "results/calibration"
+  datasets: "results/datasets"
+  simulation: "results/simulation"
+
+notebooks:
+  root: "notebooks"

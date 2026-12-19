@@ -1,0 +1,30 @@
+# V0.1.7 low-power IQ qualification
+
+Frozen:
+- Step00 LAN/VISA PASS
+- Step01 options PASS
+- Step02 Spectrum Trace PASS
+- Step03 complex IQ PASS
+  FETCh:WAVeform0?
+  502 float32
+  2008 bytes
+  251 complex samples
+  error queue 0
+
+V0.1.7:
+- RF-OFF baseline
+- manual VXG 13.56 MHz / -30 dBm
+- analyzer center 13.55 MHz
+- expected complex baseband +10 kHz
+- Measurement Time 10 ms
+- Digital IF BW 100 kHz
+
+Bring-up thresholds:
+- >=500 complex samples
+- frequency error <=500 Hz
+- tone SNR >=15 dB
+- CW-offset EVM <=25%
+- metadata point count consistent with Waveform0
+- SCPI error queue clean
+
+These are engineering qualification thresholds, not paper claims.

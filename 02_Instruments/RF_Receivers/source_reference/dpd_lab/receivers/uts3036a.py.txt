@@ -1,0 +1,20 @@
+from __future__ import annotations
+from pathlib import Path
+from typing import Any
+import yaml
+PROJECT_ROOT=Path(__file__).resolve().parents[2]
+CONFIG_PATH=PROJECT_ROOT/"config/01_single_instrument/uts3036a_verified.yaml"
+def load_verified_config()->dict[str,Any]:
+    return yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+def capability(use_case:str)->dict[str,Any]:
+    table=load_verified_config().get("use_cases",{})
+    key=str(use_case).strip().lower()
+    if key not in table: raise KeyError(f"UTS3036A未知use_case: {use_case}")
+    return dict(table[key])
+def assert_supported(use_case:str)->None:
+    item=capability(use_case)
+    if not bool(item.get("allowed",False)):
+        raise RuntimeError(f"UTS3036A不允许作为{use_case}正式接收路径：{item.get('meaning','')}")
+def capture_short_iq(*args,**kwargs):
+    from dpd_lab._verified_core.instruments.uts_iq import acquire_uni_t_uts3036a_iq_spectrum
+    return acquire_uni_t_uts3036a_iq_spectrum(*args,**kwargs)

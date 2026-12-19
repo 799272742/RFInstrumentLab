@@ -1,0 +1,59 @@
+project:
+  name: DPD_Lab_V8_1_5
+  carrier_frequency_hz: 13560000.0
+  system_impedance_ohm: 50.0
+  results_root: results
+  datasets_root: datasets
+  calibration_root: calibration
+  version: V8.1.5
+  main_steps: step01-step09
+  auxiliary_instruments:
+  - n5171b
+  - dsox3104t
+instruments:
+  n5171b:
+    resource: TCPIP0::192.168.50.100::inst0::INSTR
+    visa_backend: '@py'
+    timeout_ms: 10000
+    expected_idn_contains: N5171B
+  vxg:
+    resource: TCPIP0::169.254.95.154::inst0::INSTR
+    visa_backend: '@py'
+    timeout_ms: 30000
+    expected_idn_contains: M9484C
+    serial_number: MY65210003
+  uts3036a:
+    resource: TCPIP::192.168.50.110::INSTR
+    visa_backend: '@py'
+    timeout_ms: 30000
+    expected_idn_contains: UTS3036A
+    serial_number: ASAC125460003
+    network_check_note: 重启后检查子网掩码为255.255.255.0。
+  upo2104hd:
+    resource: USB0::0x5656::0x0832::APH2325150005::0::INSTR
+    visa_backend: C:/Windows/System32/visa64.dll
+    timeout_ms: 15000
+    expected_idn_contains: UPO2104HD
+    serial_number: APH2325150005
+  dsox3104t:
+    resource: USB0::0x2A8D::0x1760::MY62164408::0::INSTR
+    visa_backend: C:/Windows/System32/visa64.dll
+    timeout_ms: 10000
+    expected_idn_contains: DSO-X 3104T
+    serial_number: MY62164408
+verified_physical_chain:
+  order:
+  - VXG
+  - C_TX1_black_2p4mm
+  - C_TX2_pink
+  - S0_splitter
+  analyzer_branch: S0-A -> CA -> UTS3036A
+  scope_branch: S0-B -> CB -> UPO2104HD_CH3_50ohm
+  never_reverse:
+  - C_TX1_black_2p4mm
+  - C_TX2_pink
+global_safety:
+  low_power_hard_limit_dbm: -10.0
+  require_rf_off_at_start: true
+  require_rf_off_at_exit: true
+  allow_high_power_operation: false

@@ -1,0 +1,19 @@
+# Keysight/Agilent N5171B EXG 射频信号发生器连接配置。
+keysight_n5171b_instrument:
+  enabled: true
+  manufacturer: "Keysight/Agilent"
+  equipment_type_cn: "射频信号发生器"
+  model: "N5171B"
+  expected_idn_contains: "N5171B"
+  serial_number: "MY61253188"
+  firmware_version: "B.01.96"
+  connection_type: "LAN_VXI11"
+  static_ipv4_address: "192.168.50.100"
+  subnet_mask: "255.255.255.0"
+  default_gateway: "0.0.0.0"
+  resource: "TCPIP0::192.168.50.100::inst0::INSTR"
+  visa_backend: "@py"
+  timeout_ms: 10000
+  connection_verified: true
+  last_verified_idn: "Agilent Technologies, N5171B, MY61253188, B.01.96"
+  notes: "通过实验交换机LAN连接。用于低功率连续波；不支持用户自定义数字I/Q回放。"

@@ -1,0 +1,32 @@
+algorithm:
+  name: PIMN
+  mode: single_target
+  input_file: data/pimn_group3_13points.csv
+
+experiment:
+  reset_before_run: true
+  initial_c1_pf: 275.0
+  initial_c2_pf: 800.0
+  continuous_samples: true
+  stop_on_failure: true
+  repeat_count: 5
+  require_step02_pass: true
+  use_step02_recommended_strategy: true
+
+control:
+  c1_tolerance_pf: 1.0
+  c2_tolerance_pf: 1.0
+  motion_threshold_pf: 0.5
+  stable_frame_count: 3
+  target_timeout_s: 25.0
+
+  align_send_after_status_frame: true
+  fresh_status_frame_wait_s: 1.0
+  send_guard_delay_s: 0.04
+  post_success_delay_s: 0.35
+
+  send_strategy: retry
+  no_motion_retry_s: 1.2
+  max_send_attempts: 4
+  counter_sequence:
+    - 127

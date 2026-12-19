@@ -1,0 +1,56 @@
+receive_test:
+  duration_s: 60.0
+control_test:
+  mode: mechanism_diagnostic
+  targets:
+  - - 100.0
+    - 200.0
+  - - 450.0
+    - 200.0
+  - - 450.0
+    - 1000.0
+  - - 450.0
+    - 200.0
+  diagnostic:
+    single_frame:
+      enabled: true
+      observation_s: 3.0
+      repeat_count: 1
+    double_pulse:
+      enabled: true
+      intervals_s:
+      - 0.02
+      - 0.05
+      - 0.1
+      - 0.2
+      - 0.5
+      repeat_count_per_interval: 1
+    preactivation:
+      enabled: true
+      delays_s:
+      - 0.05
+      - 0.2
+      repeat_count_per_delay: 1
+    selection:
+      minimum_success_rate: 1.0
+      verification_repeat_count: 3
+  recovery_control:
+    no_motion_retry_s: 1.2
+    target_timeout_s: 20.0
+    max_send_attempts: 4
+    post_success_delay_s: 0.35
+control:
+  c1_tolerance_pf: 1.0
+  c2_tolerance_pf: 1.0
+  motion_threshold_pf: 0.5
+  stable_frame_count: 3
+  no_motion_retry_s: 1.2
+  target_timeout_s: 6.0
+  max_send_attempts: 4
+  align_send_after_status_frame: true
+  fresh_status_frame_wait_s: 1.0
+  send_guard_delay_s: 0.04
+  post_success_delay_s: 0.35
+  counter_sequence:
+  - 127
+  - 128

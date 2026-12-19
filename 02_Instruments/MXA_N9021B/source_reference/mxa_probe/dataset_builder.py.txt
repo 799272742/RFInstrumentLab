@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Tuple
+
+import numpy as np
+
+from .iq_alignment import AlignmentResult
+
+
+@dataclass
+class DatasetBuildResult:
+    x_aligned: np.ndarray
+    y_aligned_physical: np.ndarray
+    y_affine_normalized: np.ndarray
+    valid_mask: np.ndarray
+    split_labels: np.ndarray
+    split_ranges: dict
+    qa: dict
+
+
+def _finite_complex(z: np.ndarray) -> bool:
+    x = np.asarray(z)
+    return bool(np.all(np.isfinite(x.real)) and np.all(np.isfinite(x.imag)))
+
+
+def contiguous_split_ranges(
+    n: int,
+    *,
+    train_fraction: float,
+    validation_fraction: float,
+    test_fraction: float,
+) -> dict:
+    n = int(n)
+    if n < 3:
+        raise ValueError("dataset too short")
+    fractions = np.asarray(
+        [train_fraction, validation_fraction, test_fraction],
+        dtype=np.float64,
+    )
+    if np.any(fractions <= 0) or abs(float(fractions.sum()) - 1.0) > 1e-9:
+        raise ValueError("split fractions must be positive and sum to 1")
+
+    n_train = int(np.floor(n * fractions[0]))
+    n_val = int(np.floor(n * fractions[1]))
+    n_test = n - n_train - n_val
+    if min(n_train, n_val, n_test) <= 0:
+        raise ValueError("a split is empty")
+
+    return {
+        "train": [0, n_train],
+        "validation": [n_train, n_train + n_val],
+        "test": [n_train + n_val, n],
+    }
+
+
+def build_standard_dpd_dataset(
+    result: AlignmentResult,
+    *,
+    edge_trim_samples: int,
+    train_fraction: float,
+    validation_fraction: float,
+    test_fraction: float,
+) -> DatasetBuildResult:
+    x = np.asarray(result.reference_segment, dtype=np.complex128).ravel()
+    y = np.asarray(result.measured_oriented, dtype=np.complex128).ravel()
+    if x.size != y.size:
+        raise ValueError("aligned x/y point counts differ")
+    if x.size < 512:
+        raise ValueError("aligned pair too short")
+    if not _finite_complex(x) or not _finite_complex(y):
+        raise ValueError("aligned pair contains NaN/Inf")
+
+    trim = int(edge_trim_samples)
+    if trim < 0 or 2 * trim >= x.size - 3:
+        raise ValueError("invalid edge_trim_samples")
+
+    gain = complex(result.complex_gain)
+    offset = complex(result.complex_offset)
+    if abs(gain) <= 1e-20:
+        raise ValueError("global complex gain is zero")
+
+    # Important: y_aligned_physical preserves the measured physical PA/chain behavior.
+    # y_affine_normalized removes only one global complex affine mapping.
+    y_norm = (y - offset) / gain
+
+    valid = np.zeros(x.size, dtype=bool)
+    valid[trim:x.size - trim] = True
+    valid_idx = np.flatnonzero(valid)
+    ranges_local = contiguous_split_ranges(
+        valid_idx.size,
+        train_fraction=float(train_fraction),
+        validation_fraction=float(validation_fraction),
+        test_fraction=float(test_fraction),
+    )
+
+    labels = np.full(x.size, -1, dtype=np.int8)
+    label_map = {"train": 0, "validation": 1, "test": 2}
+    ranges_global = {}
+    for name, (a, b) in ranges_local.items():
+        ids = valid_idx[a:b]
+        labels[ids] = label_map[name]
+        ranges_global[name] = {
+            "valid_index_start": int(a),
+            "valid_index_stop_exclusive": int(b),
+            "global_index_start": int(ids[0]),
+            "global_index_stop_exclusive": int(ids[-1] + 1),
+            "count": int(ids.size),
+        }
+
+    err = y_norm[valid] - x[valid]
+    ref_e = float(np.vdot(x[valid], x[valid]).real)
+    err_e = float(np.vdot(err, err).real)
+    qa = {
+        "total_points": int(x.size),
+        "edge_trim_samples_each_side": trim,
+        "valid_points": int(valid.sum()),
+        "x_rms_valid": float(np.sqrt(np.mean(np.abs(x[valid]) ** 2))),
+        "y_physical_rms_valid": float(np.sqrt(np.mean(np.abs(y[valid]) ** 2))),
+        "y_affine_normalized_rms_valid": float(np.sqrt(np.mean(np.abs(y_norm[valid]) ** 2))),
+        "affine_normalized_nmse_db_valid": float(
+            10.0 * np.log10(max(err_e, np.finfo(float).tiny) / max(ref_e, np.finfo(float).tiny))
+        ),
+        "finite": bool(
+            _finite_complex(x) and _finite_complex(y) and _finite_complex(y_norm)
+        ),
+    }
+
+    return DatasetBuildResult(
+        x_aligned=x,
+        y_aligned_physical=y,
+        y_affine_normalized=y_norm,
+        valid_mask=valid,
+        split_labels=labels,
+        split_ranges=ranges_global,
+        qa=qa,
+    )
+
+
+def _save_pair_npz(
+    path: Path,
+    *,
+    x: np.ndarray,
+    y_physical: np.ndarray,
+    y_normalized: np.ndarray,
+    global_indices: np.ndarray,
+    sample_rate_sps: float,
+) -> None:
+    np.savez_compressed(
+        Path(path),
+        x_aligned=np.asarray(x, dtype=np.complex128),
+        y_aligned_physical=np.asarray(y_physical, dtype=np.complex128),
+        y_affine_normalized=np.asarray(y_normalized, dtype=np.complex128),
+        global_indices=np.asarray(global_indices, dtype=np.int64),
+        sample_rate_sps=float(sample_rate_sps),
+    )
+
+
+def save_standard_dataset(
+    output_dir: Path,
+    build: DatasetBuildResult,
+    *,
+    sample_rate_sps: float,
+    raw_reference_period: np.ndarray,
+    raw_measured_capture: np.ndarray,
+    raw_metadata: np.ndarray,
+) -> dict:
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    np.savez_compressed(
+        out / "raw_capture.npz",
+        reference_period=np.asarray(raw_reference_period, dtype=np.complex128),
+        measured_capture=np.asarray(raw_measured_capture, dtype=np.complex128),
+        waveform1_metadata=np.asarray(raw_metadata, dtype=np.float64),
+        sample_rate_sps=float(sample_rate_sps),
+    )
+    np.savez_compressed(
+        out / "aligned_full.npz",
+        x_aligned=build.x_aligned,
+        y_aligned_physical=build.y_aligned_physical,
+        y_affine_normalized=build.y_affine_normalized,
+        valid_mask=build.valid_mask,
+        split_labels=build.split_labels,
+        sample_rate_sps=float(sample_rate_sps),
+    )
+
+    valid_idx = np.flatnonzero(build.valid_mask)
+    _save_pair_npz(
+        out / "training_pair_all.npz",
+        x=build.x_aligned[valid_idx],
+        y_physical=build.y_aligned_physical[valid_idx],
+        y_normalized=build.y_affine_normalized[valid_idx],
+        global_indices=valid_idx,
+        sample_rate_sps=sample_rate_sps,
+    )
+
+    label_names = [(0, "train"), (1, "validation"), (2, "test")]
+    for label, name in label_names:
+        ids = np.flatnonzero(build.split_labels == label)
+        _save_pair_npz(
+            out / f"training_pair_{name}.npz",
+            x=build.x_aligned[ids],
+            y_physical=build.y_aligned_physical[ids],
+            y_normalized=build.y_affine_normalized[ids],
+            global_indices=ids,
+            sample_rate_sps=sample_rate_sps,
+        )
+
+    csv_path = out / "aligned_pairs.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "index", "time_s",
+            "x_i", "x_q",
+            "y_physical_i", "y_physical_q",
+            "y_affine_normalized_i", "y_affine_normalized_q",
+            "valid", "split",
+        ])
+        split_names = {-1: "trimmed", 0: "train", 1: "validation", 2: "test"}
+        for i in range(build.x_aligned.size):
+            w.writerow([
+                i,
+                f"{i / float(sample_rate_sps):.12e}",
+                f"{build.x_aligned[i].real:.12e}",
+                f"{build.x_aligned[i].imag:.12e}",
+                f"{build.y_aligned_physical[i].real:.12e}",
+                f"{build.y_aligned_physical[i].imag:.12e}",
+                f"{build.y_affine_normalized[i].real:.12e}",
+                f"{build.y_affine_normalized[i].imag:.12e}",
+                int(build.valid_mask[i]),
+                split_names[int(build.split_labels[i])],
+            ])
+
+    return {
+        "files": {
+            "raw_capture_npz": str(out / "raw_capture.npz"),
+            "aligned_full_npz": str(out / "aligned_full.npz"),
+            "training_pair_all_npz": str(out / "training_pair_all.npz"),
+            "training_pair_train_npz": str(out / "training_pair_train.npz"),
+            "training_pair_validation_npz": str(out / "training_pair_validation.npz"),
+            "training_pair_test_npz": str(out / "training_pair_test.npz"),
+            "aligned_pairs_csv": str(csv_path),
+        },
+        "split_ranges": build.split_ranges,
+        "qa": build.qa,
+    }

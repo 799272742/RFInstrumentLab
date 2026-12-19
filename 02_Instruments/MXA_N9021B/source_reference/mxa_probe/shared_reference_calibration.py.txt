@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+
+def is_placeholder(value: Any) -> bool:
+    s = str(value).strip()
+    return (not s) or s.upper().startswith("EDIT_ME")
+
+
+def reproducibility_checks(cfg: dict) -> dict:
+    r = cfg["reproducibility"]
+    ref = r["reference_clock"]
+    rf = r["direct_rf_chain"]
+    return {
+        "labels_confirmed": bool(r["labels_confirmed"]),
+        "reference_clock_cable_id_set": not is_placeholder(ref["cable_id"]),
+        "rf_cable_1_id_set": not is_placeholder(rf["cable_1_id"]),
+        "rf_cable_2_id_set": not is_placeholder(rf["cable_2_id"]),
+        "rf_order_keeps_black_then_pink": (
+            "black" not in str(rf["cable_2_description"]).lower()
+            and "黑色" in str(rf["cable_1_description"])
+            and "粉色" in str(rf["cable_2_description"])
+        ),
+    }
+
+
+def vxg_error_queue(inst, max_count: int = 8) -> list[str]:
+    out = []
+    for _ in range(int(max_count)):
+        try:
+            s = str(inst.query("SYSTem:ERRor?")).strip()
+        except Exception as exc:
+            out.append(f"QUERY_EXCEPTION:{exc!r}")
+            break
+        out.append(s)
+        if s.startswith("+0") or s.startswith("0,") or s == "0":
+            break
+    return out
+
+
+def _write_clean(inst, cmd: str) -> None:
+    inst.write(cmd)
+    errs = vxg_error_queue(inst)
+    if not errs or not (errs[-1].startswith("+0") or errs[-1].startswith("0,") or errs[-1] == "0"):
+        raise RuntimeError(f"VXG command failed: {cmd}; errors={errs}")
+
+
+def query_text(inst, cmd: str) -> str:
+    return str(inst.query(cmd)).strip()
+
+
+def configure_vxg_external_10mhz(
+    inst,
+    *,
+    frequency_hz: float,
+    locking_range: str,
+    timeout_s: float,
+    poll_interval_s: float,
+) -> dict:
+    # Official M9484C reference commands.
+    old_timeout = getattr(inst, "timeout", None)
+    try:
+        if old_timeout is not None:
+            inst.timeout = max(int(timeout_s * 1000) + 5000, 40000)
+        _write_clean(inst, ":ROSCillator:SOURce:AUTO OFF")
+        _write_clean(inst, f":ROSCillator:FREQuency:EXTernal {float(frequency_hz):.12g}")
+        _write_clean(inst, f":ROSCillator:FREQuency:EXTernal:LRANge {str(locking_range)}")
+        _write_clean(inst, ":ROSCillator:SOURce EXTernal")
+
+        t0 = time.monotonic()
+        polls = []
+        current = ""
+        while time.monotonic() - t0 <= float(timeout_s):
+            current = query_text(inst, ":ROSCillator:SOURce:CURRent?").upper()
+            polls.append({
+                "elapsed_s": float(time.monotonic() - t0),
+                "current_reference_source": current,
+            })
+            if current.startswith("EXT"):
+                break
+            time.sleep(float(poll_interval_s))
+
+        return {
+            "requested_source": query_text(inst, ":ROSCillator:SOURce?"),
+            "current_source": current,
+            "external_frequency_hz": float(query_text(inst, ":ROSCillator:FREQuency:EXTernal?")),
+            "locking_range": query_text(inst, ":ROSCillator:FREQuency:EXTernal:LRANge?"),
+            "external_active": bool(current.startswith("EXT")),
+            "polls": polls,
+            "errors": vxg_error_queue(inst),
+        }
+    finally:
+        if old_timeout is not None:
+            inst.timeout = old_timeout
+
+
+def restore_vxg_internal_reference(inst) -> dict:
+    old_timeout = getattr(inst, "timeout", None)
+    try:
+        if old_timeout is not None:
+            inst.timeout = max(int(old_timeout), 40000)
+        _write_clean(inst, ":ROSCillator:SOURce:AUTO OFF")
+        _write_clean(inst, ":ROSCillator:SOURce INTernal")
+        time.sleep(0.25)
+        current = query_text(inst, ":ROSCillator:SOURce:CURRent?").upper()
+        return {
+            "requested_source": query_text(inst, ":ROSCillator:SOURce?"),
+            "current_source": current,
+            "internal_active": bool(current.startswith("INT")),
+            "errors": vxg_error_queue(inst),
+        }
+    finally:
+        if old_timeout is not None:
+            inst.timeout = old_timeout
+
+
+def calibration_chain_manifest(cfg: dict) -> dict:
+    r = cfg["reproducibility"]
+    return {
+        "labels_confirmed": bool(r["labels_confirmed"]),
+        "reference_clock": dict(r["reference_clock"]),
+        "direct_rf_chain": dict(r["direct_rf_chain"]),
+    }

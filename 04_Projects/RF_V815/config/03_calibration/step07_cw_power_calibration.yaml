@@ -1,0 +1,17 @@
+step:
+  id: step07
+  name: cw_power_calibration
+  active_task: three_power_points
+run:
+  mode: dry_run
+workflow:
+  power_points_dbm:
+  - -30.0
+  - -25.0
+  - -20.0
+  carrier_frequency_hz: 13560000.0
+safety:
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false

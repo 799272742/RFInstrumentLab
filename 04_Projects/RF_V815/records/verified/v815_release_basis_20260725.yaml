@@ -1,0 +1,19 @@
+record_type: release_basis
+project_version: V8.1.5
+base_version: V8.1.4
+release_mode:
+  workflow_mode: live_low_power
+  start_from_step: step01
+  all_workflow_safety_confirmations: true
+  individual_step_yaml_mode: dry_run
+measurement_logic_changes: false
+inherited_fixes:
+  - windows_long_path_logging_protection
+  - streamed_workflow_console_output
+  - step03_short_record_frequency_diagnostic_only
+  - step05_short_record_frequency_diagnostic_only
+  - step07_short_record_frequency_diagnostic_only
+  - raw_500k_frequency_gate_enabled
+  - uts_carrier_frequency_authority
+hardware_rerun_required: true
+required_action: 使用V8.1.5从Step01连续运行到Step09并保存总工作流报告

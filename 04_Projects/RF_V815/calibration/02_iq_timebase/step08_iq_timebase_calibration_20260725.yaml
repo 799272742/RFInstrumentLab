@@ -1,0 +1,18 @@
+calibration_id: step08_iq_timebase_20260725
+status: verified_hardware
+repetitions: 10
+overall_quality_ok: true
+reported_sample_rate_mean_sps: 6953103.182465921
+estimated_sample_rate_mean_sps: 6900463.194171719
+estimated_sample_rate_peak_to_peak_sps: 568.441081373021
+estimated_period_points_mean: 331.2222333202425
+estimated_period_points_peak_to_peak: 0.02728517190587354
+correlation_minimum: 0.9979952948584665
+nmse_worst_db: -23.97355034615376
+evm_worst_percent: 6.341529088878607
+frequency_offset_mean_hz: -3.28503216196411
+gain_magnitude_peak_to_peak_relative: 0.003003301587919692
+safety:
+  vxg_rf_off_confirmed: true
+  temporary_waveform_deleted: true
+  vxg_error_queue: +0,"No error"

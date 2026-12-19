@@ -1,0 +1,24 @@
+step:
+  id: step01
+  name: vxg
+  active_task: safe_cw
+run:
+  mode: dry_run
+tasks:
+  safe_cw:
+    center_frequency_hz: 13560000.0
+    safe_start_power_dbm: -30.0
+    enable_rf_output: false
+  iq_capability:
+    read_only: true
+  iq_upload:
+    sample_rate_sps: 10000000.0
+    baseband_tone_hz: 100000.0
+    duration_s: 0.001
+    waveform_basename: DPD_STEP01_IQ_UPLOAD
+    allow_nonvolatile_upload: false
+    keep_uploaded_file_after_run: false
+safety:
+  physical_connection_confirmed: false
+  termination_confirmed: false
+  allow_rf_output: false

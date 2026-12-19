@@ -1,0 +1,37 @@
+import struct
+import numpy as np
+
+def parse_ieee_block(raw: bytes):
+    """
+    Parse one IEEE 488.2 definite-length block:
+      #<n><n-digit-length><payload>[terminator]
+    Returns (payload, trailing_bytes).
+    """
+    if not raw:
+        raise ValueError("empty raw response")
+    if raw[:1] != b"#":
+        raise ValueError(f"response is not IEEE block, prefix={raw[:32]!r}")
+    if len(raw) < 2:
+        raise ValueError("truncated IEEE block header")
+    nchar = raw[1:2]
+    if not nchar.isdigit():
+        raise ValueError(f"invalid IEEE block digit-count byte: {nchar!r}")
+    ndigits = int(nchar)
+    if ndigits == 0:
+        raise ValueError("indefinite-length IEEE block is not supported in this probe")
+    if len(raw) < 2 + ndigits:
+        raise ValueError("truncated IEEE block length field")
+    payload_len = int(raw[2:2+ndigits].decode("ascii"))
+    start = 2 + ndigits
+    stop = start + payload_len
+    if len(raw) < stop:
+        raise ValueError(
+            f"truncated IEEE block payload: expected={payload_len}, got={len(raw)-start}"
+        )
+    return raw[start:stop], raw[stop:]
+
+def payload_to_float32(payload: bytes, big_endian=True):
+    if len(payload) % 4:
+        raise ValueError(f"float32 payload length not divisible by 4: {len(payload)}")
+    dt = np.dtype(">f4" if big_endian else "<f4")
+    return np.frombuffer(payload, dtype=dt).astype(np.float32, copy=True)

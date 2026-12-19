@@ -1,0 +1,31 @@
+from pathlib import Path
+import json
+from .utils import ROOT
+from .config import load_config
+
+SELECTED_FILE = ROOT / "results" / "selected_resource.json"
+
+def save_selected(data):
+    SELECTED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SELECTED_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def load_selected():
+    cfg = load_config()
+    c = cfg["connection"]
+
+    if c["mode"] == "manual":
+        if not c["manual_resource"]:
+            raise RuntimeError("connection.mode=manual，但manual_resource为空。")
+        return {"resource": c["manual_resource"], "backend": None, "source": "yaml_manual"}
+
+    if SELECTED_FILE.exists():
+        d = json.loads(SELECTED_FILE.read_text(encoding="utf-8"))
+        return {"resource": d["resource"], "backend": d.get("backend"), "source": "step00_selected"}
+
+    if c["mode"] == "fixed_preferred":
+        return {"resource": c["preferred_resource"], "backend": None, "source": "yaml_fixed_preferred"}
+
+    if c.get("manual_resource"):
+        return {"resource": c["manual_resource"], "backend": None, "source": "yaml_manual_override"}
+
+    raise RuntimeError("尚无selected_resource.json。请先运行 python step00_discover_connect.py")

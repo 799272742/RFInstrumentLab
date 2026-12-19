@@ -1,0 +1,17 @@
+step:
+  id: step04
+  name: vxg_uts_cw
+  active_task: multi_power_cw
+run:
+  mode: dry_run
+workflow:
+  carrier_frequency_hz: 13560000.0
+  power_points_dbm:
+  - -30.0
+  - -25.0
+  - -20.0
+  settle_time_s: 0.8
+safety:
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  termination_confirmed: false

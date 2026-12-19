@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+射频电源自动阻抗匹配器：串口调试、实时打印、衍生量计算、CSV 采集脚本
+
+功能概述
+--------
+1. 通过 USB-RS485 串口接收匹配器每 0.2 秒主动发送的状态帧；
+2. 解析原始字段：导纳、C1/C2、电压幅值、电流幅值、相位差；
+3. 计算衍生值：Z_in、入射功率、反射功率、反射系数功率、VSWR；
+4. 将每一帧的原始量和衍生量都打印出来，并同步写入 CSV；
+5. 支持发送：自动匹配开始、停止、手动设容、预设容值。
+
+说明
+----
+1. 本脚本按你提供的 RS485 协议编写。
+2. 协议没有明确给出电压、电流、相位的工程量缩放系数，因此在 main 中预留了缩放参数。
+3. 你可以通过与射频电源小屏幕上的“入射功率、反射功率”做对比，校准这些缩放参数。
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import serial
+from serial.tools import list_ports
+
+
+# ======================================================================
+# 一、通用小工具函数
+# ======================================================================
+
+def now_str() -> str:
+    """返回当前时间字符串，保留到毫秒。"""
+    return datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+
+
+def list_serial_ports() -> List[str]:
+    """列出当前电脑可见的串口号列表。"""
+    return [item.device for item in list_ports.comports()]
+
+
+def int16_from_lo_hi(lo: int, hi: int) -> int:
+    """把低字节+高字节解析为有符号 16 位整数。"""
+    value = (hi << 8) | lo
+    if value >= 0x8000:
+        value -= 0x10000
+    return value
+
+
+def uint16_from_lo_hi(lo: int, hi: int) -> int:
+    """把低字节+高字节解析为无符号 16 位整数。"""
+    return (hi << 8) | lo
+
+
+def int32_from_4bytes(b0: int, b1: int, b2: int, b3: int) -> int:
+    """把 4 个小端字节解析为有符号 32 位整数。"""
+    value = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+    if value >= 0x80000000:
+        value -= 0x100000000
+    return value
+
+
+def split_u16_le(value: int) -> List[int]:
+    """把一个 16 位整数拆成小端的 [低字节, 高字节]。"""
+    value = int(value) & 0xFFFF
+    return [value & 0xFF, (value >> 8) & 0xFF]
+
+
+def bytes_to_hex_string(data: bytes) -> str:
+    """把字节串转成空格分隔的十六进制字符串。"""
+    return ' '.join(f'{b:02X}' for b in data)
+
+
+# ======================================================================
+# 二、衍生值计算函数（一个衍生值一个函数）
+# ======================================================================
+
+def calc_z_in_from_admittance(y_real_s: float, y_imag_s: float) -> complex:
+    """由导纳 Y=G+jB 计算输入阻抗 Z_in=1/Y。"""
+    y_in = complex(y_real_s, y_imag_s)
+    if abs(y_in) < 1e-15:
+        raise ZeroDivisionError('导纳过小，无法计算 Z_in')
+    return 1.0 / y_in
+
+
+def calc_gamma_from_zin(z_in: complex, z0_ohm: float) -> complex:
+    """由输入阻抗计算反射系数 Gamma=(Zin-Z0)/(Zin+Z0)。"""
+    denominator = z_in + z0_ohm
+    if abs(denominator) < 1e-15:
+        raise ZeroDivisionError('Z_in + Z0 过小，无法计算 Gamma')
+    return (z_in - z0_ohm) / denominator
+
+
+def calc_gamma_power(gamma: complex) -> float:
+    """计算反射系数功率 |Gamma|^2。"""
+    return abs(gamma) ** 2
+
+
+def calc_vswr_from_gamma(gamma: complex) -> float:
+    """由反射系数计算 VSWR=(1+|G|)/(1-|G|)。"""
+    gamma_abs = abs(gamma)
+    if gamma_abs >= 0.999999:
+        return float('inf')
+    return (1.0 + gamma_abs) / (1.0 - gamma_abs)
+
+
+def calc_phase_deg_from_raw(phase_raw: int, phase_scale_deg_per_lsb: float, phase_offset_deg: float) -> float:
+    """把相位原始值换算为度。"""
+    return phase_raw * phase_scale_deg_per_lsb + phase_offset_deg
+
+
+def calc_v_rms_from_raw(v_raw: int, voltage_scale: float, voltage_offset: float) -> float:
+    """把电压原始值换算为 RMS 电压。"""
+    return v_raw * voltage_scale + voltage_offset
+
+
+def calc_i_rms_from_raw(i_raw: int, current_scale: float, current_offset: float) -> float:
+    """把电流原始值换算为 RMS 电流。"""
+    return i_raw * current_scale + current_offset
+
+
+def calc_net_active_power(v_rms: float, i_rms: float, phase_deg: float) -> float:
+    """按 P=V*I*cos(phi) 计算净有功功率。"""
+    return v_rms * i_rms * math.cos(math.radians(phase_deg))
+
+
+def calc_forward_power(p_net: float, gamma_power: float) -> float:
+    """按 P_fwd = P_net / (1 - |Gamma|^2) 计算入射功率。"""
+    denominator = 1.0 - gamma_power
+    if abs(denominator) < 1e-12:
+        return float('nan')
+    return p_net / denominator
+
+
+def calc_reflected_power(forward_power: float, gamma_power: float) -> float:
+    """按 P_ref = |Gamma|^2 * P_fwd 计算反射功率。"""
+    return forward_power * gamma_power
+
+
+# ======================================================================
+# 三、匹配器串口客户端类
+# ======================================================================
+
+class RFMatcherClient:
+    """封装串口打开、发命令、接收帧、解析帧、打印结果、写 CSV。"""
+
+    def __init__(
+        self,
+        port: str,
+        baudrate: int,
+        timeout_s: float,
+        z0_ohm: float,
+        csv_path: str,
+        voltage_scale: float,
+        voltage_offset: float,
+        current_scale: float,
+        current_offset: float,
+        phase_scale_deg_per_lsb: float,
+        phase_offset_deg: float,
+        print_raw_frame: bool,
+        print_parsed_summary: bool,
+        write_csv_every_frame: bool,
+    ) -> None:
+        # 保存串口参数
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout_s = timeout_s
+
+        # 保存参考阻抗
+        self.z0_ohm = z0_ohm
+
+        # 保存输出 CSV 路径
+        self.csv_path = Path(csv_path)
+
+        # 保存电压/电流/相位的缩放参数
+        self.voltage_scale = voltage_scale
+        self.voltage_offset = voltage_offset
+        self.current_scale = current_scale
+        self.current_offset = current_offset
+        self.phase_scale_deg_per_lsb = phase_scale_deg_per_lsb
+        self.phase_offset_deg = phase_offset_deg
+
+        # 保存打印和写文件的开关
+        self.print_raw_frame = print_raw_frame
+        self.print_parsed_summary = print_parsed_summary
+        self.write_csv_every_frame = write_csv_every_frame
+
+        # 串口对象，初始为空
+        self.ser: Optional[serial.Serial] = None
+
+        # 协议要求的发送计数器
+        self.tx_counter = 0
+
+        # 串口接收缓冲区
+        self.rx_buffer = bytearray()
+
+        # 判断 CSV 是否已写过表头
+        self.csv_header_written = self.csv_path.exists() and self.csv_path.stat().st_size > 0
+
+    def open(self) -> None:
+        """按 115200, 8N1 打开串口。"""
+        self.ser = serial.Serial(
+            port=self.port,
+            baudrate=self.baudrate,
+            timeout=self.timeout_s,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+        )
+        print(f'[INFO] 串口已打开: {self.port}, baudrate={self.baudrate}')
+
+    def close(self) -> None:
+        """关闭串口。"""
+        if self.ser is not None and self.ser.is_open:
+            self.ser.close()
+            print('[INFO] 串口已关闭')
+
+    def _build_command_frame(
+        self,
+        auto_or_manual: int,
+        match_enable: int,
+        preset_mode: int,
+        manual_c1_pf: float,
+        manual_c2_pf: float,
+        preset_c1_pf: float,
+        preset_c2_pf: float,
+        freq_comp_32bit: int,
+    ) -> bytes:
+        """按协议构造 18 字节命令帧：0x55AA + 16 字节数据区。"""
+        self.tx_counter = (self.tx_counter + 1) & 0xFF
+
+        manual_c1_x10 = int(round(manual_c1_pf * 10.0))
+        manual_c2_x10 = int(round(manual_c2_pf * 10.0))
+        preset_c1_x10 = int(round(preset_c1_pf * 10.0))
+        preset_c2_x10 = int(round(preset_c2_pf * 10.0))
+
+        m_c1_lo, m_c1_hi = split_u16_le(manual_c1_x10)
+        m_c2_lo, m_c2_hi = split_u16_le(manual_c2_x10)
+        p_c1_lo, p_c1_hi = split_u16_le(preset_c1_x10)
+        p_c2_lo, p_c2_hi = split_u16_le(preset_c2_x10)
+
+        freq_comp_32bit = int(freq_comp_32bit) & 0xFFFFFFFF
+        f0 = freq_comp_32bit & 0xFF
+        f1 = (freq_comp_32bit >> 8) & 0xFF
+        f2 = (freq_comp_32bit >> 16) & 0xFF
+        f3 = (freq_comp_32bit >> 24) & 0xFF
+
+        payload = bytes([
+            self.tx_counter,
+            auto_or_manual,
+            match_enable,
+            preset_mode,
+            m_c1_lo,
+            m_c1_hi,
+            m_c2_lo,
+            m_c2_hi,
+            p_c1_lo,
+            p_c1_hi,
+            p_c2_lo,
+            p_c2_hi,
+            f0,
+            f1,
+            f2,
+            f3,
+        ])
+
+        return bytes([0x55, 0xAA]) + payload
+
+    def _write_frame(self, frame: bytes) -> None:
+        """将命令帧写入串口，并打印 TX 十六进制内容。"""
+        if self.ser is None or not self.ser.is_open:
+            raise RuntimeError('串口未打开，无法发送命令')
+        self.ser.write(frame)
+        self.ser.flush()
+        print(f'[TX] {bytes_to_hex_string(frame)}')
+
+    def send_auto_start(self, freq_comp_32bit: int = 0) -> None:
+        """发送自动匹配开始命令。"""
+        frame = self._build_command_frame(0, 1, 0, 0.0, 0.0, 0.0, 0.0, freq_comp_32bit)
+        self._write_frame(frame)
+
+    def send_stop(self, freq_comp_32bit: int = 0) -> None:
+        """发送停止匹配命令。"""
+        frame = self._build_command_frame(0, 0, 0, 0.0, 0.0, 0.0, 0.0, freq_comp_32bit)
+        self._write_frame(frame)
+
+    def send_manual_caps(self, c1_pf: float, c2_pf: float, freq_comp_32bit: int = 0) -> None:
+        """发送手动设置电容命令。"""
+        frame = self._build_command_frame(1, 1, 0, c1_pf, c2_pf, 0.0, 0.0, freq_comp_32bit)
+        self._write_frame(frame)
+
+    def send_preset_caps(self, c1_pf: float, c2_pf: float, freq_comp_32bit: int = 0) -> None:
+        """发送设置预设电容命令。"""
+        frame = self._build_command_frame(0, 0, 1, 0.0, 0.0, c1_pf, c2_pf, freq_comp_32bit)
+        self._write_frame(frame)
+
+    def _try_extract_one_frame(self) -> Optional[bytes]:
+        """从接收缓冲区里尝试提取一帧 27 字节的状态帧。"""
+        full_len = 27
+
+        while True:
+            # 缓冲区连帧头都不够，就先返回
+            if len(self.rx_buffer) < 2:
+                return None
+
+            # 查找帧头 0x55AB
+            start_index = self.rx_buffer.find(b'\x55\xAB')
+
+            # 找不到帧头就清空无效缓存
+            if start_index < 0:
+                self.rx_buffer.clear()
+                return None
+
+            # 丢弃帧头前面的杂字节
+            if start_index > 0:
+                del self.rx_buffer[:start_index]
+
+            # 长度不够一整帧，等待后续字节
+            if len(self.rx_buffer) < full_len:
+                return None
+
+            # 取出完整一帧，并从缓冲区删除
+            frame = bytes(self.rx_buffer[:full_len])
+            del self.rx_buffer[:full_len]
+            return frame
+
+    def parse_frame(self, frame: bytes) -> Dict[str, float]:
+        """解析一帧状态帧，并返回原始字段 + 衍生值字典。"""
+        if len(frame) != 27:
+            raise ValueError(f'帧长度错误，期望 27，实际 {len(frame)}')
+        if not (frame[0] == 0x55 and frame[1] == 0xAB):
+            raise ValueError('帧头错误，不是 0x55AB')
+
+        payload = frame[2:]
+
+        # ---------------- 原始协议字段解析 ----------------
+        counter_rx = payload[0]
+        mode = payload[1]
+        mode_dup = payload[2]
+        match_enable = payload[3]
+
+        y_real_raw = uint16_from_lo_hi(payload[4], payload[5])
+        y_imag_raw = int16_from_lo_hi(payload[6], payload[7])
+
+        c1_raw = uint16_from_lo_hi(payload[8], payload[9])
+        c2_raw = uint16_from_lo_hi(payload[10], payload[11])
+
+        v_amp_raw = int32_from_4bytes(payload[12], payload[13], payload[14], payload[15])
+        i_amp_raw = int32_from_4bytes(payload[16], payload[17], payload[18], payload[19])
+        phase_raw = int16_from_lo_hi(payload[20], payload[21])
+
+        counter_tx_low = payload[22]
+        counter_tx_high = payload[23]
+        frame_tail = payload[24]
+        tail_ok = 1 if frame_tail == 0x1E else 0
+
+        # ---------------- 原始量换算为工程量 ----------------
+        y_real_s = y_real_raw / 10000.0
+        y_imag_s = y_imag_raw / 10000.0
+        c1_pf = c1_raw / 10.0
+        c2_pf = c2_raw / 10.0
+
+        v_rms = calc_v_rms_from_raw(v_amp_raw, self.voltage_scale, self.voltage_offset)
+        i_rms = calc_i_rms_from_raw(i_amp_raw, self.current_scale, self.current_offset)
+        phase_deg = calc_phase_deg_from_raw(phase_raw, self.phase_scale_deg_per_lsb, self.phase_offset_deg)
+
+        # ---------------- 衍生值计算 ----------------
+        z_in = calc_z_in_from_admittance(y_real_s, y_imag_s)
+        gamma = calc_gamma_from_zin(z_in, self.z0_ohm)
+        gamma_power = calc_gamma_power(gamma)
+        vswr = calc_vswr_from_gamma(gamma)
+        p_net = calc_net_active_power(v_rms, i_rms, phase_deg)
+        p_fwd = calc_forward_power(p_net, gamma_power)
+        p_ref = calc_reflected_power(p_fwd, gamma_power)
+
+        # ---------------- 输出结果字典 ----------------
+        return {
+            'timestamp': now_str(),
+            'frame_hex': bytes_to_hex_string(frame),
+
+            'counter_rx': counter_rx,
+            'mode': mode,
+            'mode_dup': mode_dup,
+            'match_enable': match_enable,
+            'tail_ok': tail_ok,
+
+            'y_real_raw': y_real_raw,
+            'y_imag_raw': y_imag_raw,
+            'c1_raw_x10': c1_raw,
+            'c2_raw_x10': c2_raw,
+            'v_amp_raw': v_amp_raw,
+            'i_amp_raw': i_amp_raw,
+            'phase_raw': phase_raw,
+
+            'y_real_s': y_real_s,
+            'y_imag_s': y_imag_s,
+            'c1_pf': c1_pf,
+            'c2_pf': c2_pf,
+            'v_rms': v_rms,
+            'i_rms': i_rms,
+            'phase_deg': phase_deg,
+
+            'zin_real_ohm': z_in.real,
+            'zin_imag_ohm': z_in.imag,
+
+            'gamma_real': gamma.real,
+            'gamma_imag': gamma.imag,
+            'gamma_abs': abs(gamma),
+            'gamma_power': gamma_power,
+
+            'vswr': vswr,
+            'p_net_w': p_net,
+            'p_forward_w': p_fwd,
+            'p_reflected_w': p_ref,
+
+            'counter_tx_low': counter_tx_low,
+            'counter_tx_high': counter_tx_high,
+        }
+
+    def print_result(self, data: Dict[str, float]) -> None:
+        """把每一帧的原始量和衍生量按适合 PyCharm 观察的方式打印。"""
+        print('\n' + '=' * 100)
+        print(f"[时间] {data['timestamp']}")
+        if self.print_raw_frame:
+            print(f"[原始帧] {data['frame_hex']}")
+        print('[原始字段]')
+        print(
+            f"  导纳: G={data['y_real_s']:.6f} S, B={data['y_imag_s']:.6f} S | "
+            f"C1={data['c1_pf']:.1f} pF, C2={data['c2_pf']:.1f} pF | "
+            f"V_raw={data['v_amp_raw']}, I_raw={data['i_amp_raw']}, phase_raw={data['phase_raw']}"
+        )
+        print('[衍生值 - Z_in]')
+        print(
+            f"  Z_in = {data['zin_real_ohm']:.4f} "
+            f"{'+' if data['zin_imag_ohm'] >= 0 else '-'} "
+            f"{abs(data['zin_imag_ohm']):.4f}j ohm"
+        )
+        print('[衍生值 - 功率链路]')
+        print(
+            f"  V_rms={data['v_rms']:.6f}, I_rms={data['i_rms']:.6f}, "
+            f"phase={data['phase_deg']:.6f} deg, P_net={data['p_net_w']:.6f} W"
+        )
+        print(
+            f"  P_forward={data['p_forward_w']:.6f} W, "
+            f"P_reflected={data['p_reflected_w']:.6f} W"
+        )
+        print('[衍生值 - 反射]')
+        print(
+            f"  Gamma={data['gamma_real']:.6f} "
+            f"{'+' if data['gamma_imag'] >= 0 else '-'} "
+            f"{abs(data['gamma_imag']):.6f}j | "
+            f"|Gamma|={data['gamma_abs']:.6f}, |Gamma|^2={data['gamma_power']:.6f}, VSWR={data['vswr']:.6f}"
+        )
+        print('[状态字段]')
+        print(
+            f"  counter_rx={data['counter_rx']}, mode={data['mode']}, "
+            f"mode_dup={data['mode_dup']}, match_enable={data['match_enable']}, tail_ok={data['tail_ok']}"
+        )
+
+    def _write_csv_header_if_needed(self, fieldnames: List[str]) -> None:
+        """如果 CSV 还没有表头，就先写入表头。"""
+        if self.csv_header_written:
+            return
+        self.csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.csv_path.open('w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+        self.csv_header_written = True
+
+    def append_csv_row(self, data: Dict[str, float]) -> None:
+        """把一帧解析结果追加写入 CSV。"""
+        fieldnames = list(data.keys())
+        self._write_csv_header_if_needed(fieldnames)
+        with self.csv_path.open('a', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writerow(data)
+
+    def loop_receive_and_log(self, duration_s: Optional[float] = None) -> None:
+        """持续接收状态帧，并对每一帧执行：解析、打印、写 CSV。"""
+        if self.ser is None or not self.ser.is_open:
+            raise RuntimeError('串口未打开，无法接收数据')
+
+        start_time = time.time()
+        print('[INFO] 开始接收匹配器状态帧... 按 Ctrl+C 可停止')
+
+        while True:
+            # 若设置了接收时长，并且达到时长，则结束循环
+            if duration_s is not None and (time.time() - start_time) >= duration_s:
+                print('[INFO] 已达到设定接收时长，结束接收')
+                break
+
+            # 读取串口缓存里的数据；如果没有缓存，则至少读 1 字节
+            n_waiting = self.ser.in_waiting if self.ser.in_waiting > 0 else 1
+            chunk = self.ser.read(n_waiting)
+
+            # 若本次读到了数据，则加入接收缓冲区
+            if chunk:
+                self.rx_buffer.extend(chunk)
+
+            # 一次读操作里可能包含多帧，所以要循环提取
+            while True:
+                frame = self._try_extract_one_frame()
+                if frame is None:
+                    break
+
+                # 解析状态帧
+                data = self.parse_frame(frame)
+
+                # 打印该帧结果
+                if self.print_parsed_summary:
+                    self.print_result(data)
+
+                # 把该帧写入 CSV
+                if self.write_csv_every_frame:
+                    self.append_csv_row(data)
+
+
+# ======================================================================
+# 四、主程序入口：所有现场要改的参数都放在这里
+# ======================================================================
+
+if __name__ == '__main__':
+    # ------------------------------------------------------------------
+    # 1. 串口参数区
+    # ------------------------------------------------------------------
+    SERIAL_PORT = 'COM10'             # <<< 改成你的实际串口号，例如 COM10
+    BAUDRATE = 115200                 # 协议固定 115200
+    TIMEOUT_S = 0.2                   # 建议与 0.2 秒发帧周期接近
+
+    # ------------------------------------------------------------------
+    # 2. 参考阻抗参数区
+    # ------------------------------------------------------------------
+    Z0_OHM = 50.0                     # 射频系统通常为 50 欧
+
+    # ------------------------------------------------------------------
+    # 3. 工程量缩放参数区（后续可通过小屏幕功率对比来校准）
+    # ------------------------------------------------------------------
+    VOLTAGE_SCALE = 1.0               # 电压原始值 -> RMS 电压 的比例系数
+    VOLTAGE_OFFSET = 0.0              # 电压固定偏置
+
+    CURRENT_SCALE = 1.0               # 电流原始值 -> RMS 电流 的比例系数
+    CURRENT_OFFSET = 0.0              # 电流固定偏置
+
+    PHASE_SCALE_DEG_PER_LSB = 1.0     # 相位原始值 -> 度 的比例系数
+    PHASE_OFFSET_DEG = 0.0            # 相位固定偏移
+
+    # ------------------------------------------------------------------
+    # 4. 输出文件参数区
+    # ------------------------------------------------------------------
+    CSV_PATH = 'matcher_full_realtime_log.csv'   # <<< 每一帧都将写入这个 CSV
+
+    # ------------------------------------------------------------------
+    # 5. 打印和记录开关区
+    # ------------------------------------------------------------------
+    PRINT_RAW_FRAME = True            # True：打印原始十六进制帧
+    PRINT_PARSED_SUMMARY = True       # True：打印解析值和衍生值
+    WRITE_CSV_EVERY_FRAME = True      # True：每一帧都写 CSV
+
+    # ------------------------------------------------------------------
+    # 6. 启动时是否自动发送命令
+    # ------------------------------------------------------------------
+    AUTO_SEND_START_ON_BOOT = False   # True：脚本启动后自动开始匹配
+    AUTO_SEND_STOP_ON_BOOT = False    # True：脚本启动后自动发送停止
+    AUTO_SEND_MANUAL_ON_BOOT = False  # True：脚本启动后自动设置手动电容
+    AUTO_SEND_PRESET_ON_BOOT = False  # True：脚本启动后自动设置预设电容
+
+    # 仅在 AUTO_SEND_MANUAL_ON_BOOT=True 时生效
+    MANUAL_C1_PF = 206.0
+    MANUAL_C2_PF = 437.0
+
+    # 仅在 AUTO_SEND_PRESET_ON_BOOT=True 时生效
+    PRESET_C1_PF = 206.0
+    PRESET_C2_PF = 437.0
+
+    # 频率补偿原始值；协议未给明确工程比例时，先保持 0
+    FREQ_COMP_32BIT = 0
+
+    # ------------------------------------------------------------------
+    # 7. 接收时长参数区
+    # ------------------------------------------------------------------
+    RUN_DURATION_S = None             # None：一直运行，直到 Ctrl+C；如 60.0 表示跑 60 秒
+
+    # ------------------------------------------------------------------
+    # 8. 启动提示
+    # ------------------------------------------------------------------
+    print('=' * 100)
+    print('射频电源自动阻抗匹配器 - 实时接收 / 实时打印 / CSV 记录脚本')
+    print('=' * 100)
+    print(f'[INFO] 当前配置: port={SERIAL_PORT}, baudrate={BAUDRATE}, csv={CSV_PATH}')
+    print(f'[INFO] 当前可见串口列表: {list_serial_ports()}')
+    print('[INFO] 若官方上位机已占用该 COM 口，本脚本将无法打开该串口')
+    print('=' * 100)
+
+    # 创建客户端对象
+    client = RFMatcherClient(
+        port=SERIAL_PORT,
+        baudrate=BAUDRATE,
+        timeout_s=TIMEOUT_S,
+        z0_ohm=Z0_OHM,
+        csv_path=CSV_PATH,
+        voltage_scale=VOLTAGE_SCALE,
+        voltage_offset=VOLTAGE_OFFSET,
+        current_scale=CURRENT_SCALE,
+        current_offset=CURRENT_OFFSET,
+        phase_scale_deg_per_lsb=PHASE_SCALE_DEG_PER_LSB,
+        phase_offset_deg=PHASE_OFFSET_DEG,
+        print_raw_frame=PRINT_RAW_FRAME,
+        print_parsed_summary=PRINT_PARSED_SUMMARY,
+        write_csv_every_frame=WRITE_CSV_EVERY_FRAME,
+    )
+
+    try:
+        # 打开串口
+        client.open()
+
+        # 根据开关决定是否在启动后自动发送命令
+        if AUTO_SEND_STOP_ON_BOOT:
+            print('[INFO] 启动后立即发送：停止匹配')
+            client.send_stop(freq_comp_32bit=FREQ_COMP_32BIT)
+
+        if AUTO_SEND_PRESET_ON_BOOT:
+            print('[INFO] 启动后立即发送：设置预设电容')
+            client.send_preset_caps(
+                c1_pf=PRESET_C1_PF,
+                c2_pf=PRESET_C2_PF,
+                freq_comp_32bit=FREQ_COMP_32BIT,
+            )
+
+        if AUTO_SEND_MANUAL_ON_BOOT:
+            print('[INFO] 启动后立即发送：手动设置电容')
+            client.send_manual_caps(
+                c1_pf=MANUAL_C1_PF,
+                c2_pf=MANUAL_C2_PF,
+                freq_comp_32bit=FREQ_COMP_32BIT,
+            )
+
+        if AUTO_SEND_START_ON_BOOT:
+            print('[INFO] 启动后立即发送：自动匹配开始')
+            client.send_auto_start(freq_comp_32bit=FREQ_COMP_32BIT)
+
+        # 开始持续接收、打印、写 CSV
+        client.loop_receive_and_log(duration_s=RUN_DURATION_S)
+
+    except KeyboardInterrupt:
+        print('\n[INFO] 收到 Ctrl+C，中止程序')
+
+    except Exception as exc:
+        print(f'[ERROR] 程序发生异常: {exc}')
+
+    finally:
+        client.close()

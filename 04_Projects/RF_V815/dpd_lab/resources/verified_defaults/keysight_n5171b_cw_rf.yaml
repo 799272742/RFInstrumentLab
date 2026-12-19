@@ -1,0 +1,15 @@
+# Keysight/Agilent N5171B EXG 13.56 MHz连续波低功率实验配置。
+keysight_n5171b_cw_rf:
+  center_frequency_hz: 13.56e6
+  system_impedance_ohm: 50.0
+  safe_start_power_dbm: -30.0
+  power_scan_dbm: [-30.0, -25.0, -20.0, -15.0, -10.0]
+  dwell_time_s: 3.0
+  # V3默认安全状态：只设置和回读，不打开射频输出。
+  enable_rf_output: false
+  run_power_scan: false
+  disable_modulation: true
+  frequency_tolerance_hz: 1.0
+  power_tolerance_db: 0.01
+  error_query: ":SYST:ERR:CODE:NEXT?"
+  notes: "N5171B备用低功率连续波验证；功放不得接入。"

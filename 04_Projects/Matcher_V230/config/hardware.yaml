@@ -1,0 +1,26 @@
+serial:
+  port: COM9
+  baudrate: 115200
+  bytesize: 8
+  parity: N
+  stopbits: 1
+  read_timeout_s: 0.10
+  # Match manufacturer .NET SerialPort defaults; verify by receive-only test.
+  dtr_enabled: false
+  rts_enabled: false
+
+matcher:
+  c1_min_pf: 50.0
+  c1_max_pf: 500.0
+  c2_min_pf: 100.0
+  c2_max_pf: 1100.0
+  initial_c1_pf: 275.0
+  initial_c2_pf: 800.0
+  z0_ohm: 50.0
+
+safety:
+  # Step01只接收，不检查以下三个开关。
+  # Step02和Step03发送硬件指令前，三个开关必须全部改为true。
+  enable_hardware_control: false
+  matcher_self_test_completed: false
+  rf_input_disconnected_confirmed: false

@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import csv
+import numpy as np
+
+
+def watts_to_dbm(power_w: float) -> float:
+    p = float(power_w)
+    if not np.isfinite(p) or p <= 0:
+        raise ValueError("power_w must be positive and finite")
+    return 10.0 * math.log10(p * 1000.0)
+
+
+def estimate_feedback_input_dbm(
+    *,
+    main_output_power_w: float,
+    coupler_coupling_db: float,
+    additional_attenuation_db: float,
+) -> float:
+    return (
+        watts_to_dbm(main_output_power_w)
+        + float(coupler_coupling_db)
+        - float(additional_attenuation_db)
+    )
+
+
+def arm_checks(cfg: dict) -> dict:
+    arm = cfg["runtime_arm"]
+    checks = {
+        "arm_high_power_run": bool(arm["arm_high_power_run"]),
+        "run_label_set": str(arm["run_label"]).strip() not in {"", "EDIT_ME"},
+        "estimated_main_output_power_w_set": arm["estimated_main_output_power_w"] is not None,
+        "additional_feedback_attenuation_db_set": arm["additional_feedback_attenuation_db"] is not None,
+        "cooling_confirmed": bool(arm["cooling_confirmed"]),
+        "load_2000w_confirmed": bool(arm["load_2000w_confirmed"]),
+        "coupler_forward_direction_confirmed": bool(arm["coupler_forward_direction_confirmed"]),
+        "feedback_attenuation_and_protection_confirmed": bool(arm["feedback_attenuation_and_protection_confirmed"]),
+        "power_supply_and_current_limit_confirmed": bool(arm["power_supply_and_current_limit_confirmed"]),
+        "emergency_rf_off_ready": bool(arm["emergency_rf_off_ready"]),
+        "all_rf_connectors_tight_confirmed": bool(arm["all_rf_connectors_tight_confirmed"]),
+    }
+    return checks
+
+
+def power_budget(cfg: dict) -> dict:
+    arm = cfg["runtime_arm"]
+    chain = cfg["physical_chain"]
+    if arm["estimated_main_output_power_w"] is None or arm["additional_feedback_attenuation_db"] is None:
+        return {
+            "complete": False,
+            "estimated_mxa_input_dbm": None,
+            "planned_max_mxa_input_dbm": float(arm["planned_max_mxa_input_dbm"]),
+            "within_planned_limit": False,
+        }
+    est = estimate_feedback_input_dbm(
+        main_output_power_w=float(arm["estimated_main_output_power_w"]),
+        coupler_coupling_db=float(chain["forward_coupler_coupling_db"]),
+        additional_attenuation_db=float(arm["additional_feedback_attenuation_db"]),
+    )
+    return {
+        "complete": True,
+        "main_output_power_w": float(arm["estimated_main_output_power_w"]),
+        "main_output_power_dbm": watts_to_dbm(float(arm["estimated_main_output_power_w"])),
+        "coupler_coupling_db": float(chain["forward_coupler_coupling_db"]),
+        "additional_feedback_attenuation_db": float(arm["additional_feedback_attenuation_db"]),
+        "estimated_mxa_input_dbm": float(est),
+        "planned_max_mxa_input_dbm": float(arm["planned_max_mxa_input_dbm"]),
+        "within_planned_limit": bool(est <= float(arm["planned_max_mxa_input_dbm"])),
+    }
+
+
+def _segment_mean(z: np.ndarray, a: int, b: int):
+    s = np.asarray(z[a:b], dtype=np.complex128)
+    if s.size == 0:
+        return complex(np.nan, np.nan), float("nan")
+    m = np.mean(s)
+    return complex(m), float(np.mean(np.abs(s)))
+
+
+def pulse_segment_rows(
+    iq: np.ndarray,
+    pulse_rows: list[dict],
+    *,
+    segment_cfg: dict,
+) -> list[dict]:
+    z = np.asarray(iq, dtype=np.complex128).ravel()
+    out = []
+    for row in pulse_rows:
+        a = int(row["start_sample"])
+        b = int(row["stop_sample_exclusive"])
+        width = b - a
+        if width <= 8:
+            continue
+
+        def bounds(fr):
+            lo, hi = map(float, fr)
+            i0 = a + int(round(width * lo))
+            i1 = a + int(round(width * hi))
+            i0 = max(a, min(i0, b - 1))
+            i1 = max(i0 + 1, min(i1, b))
+            return i0, i1
+
+        ea, eb = bounds(segment_cfg["early_fraction"])
+        ma, mb = bounds(segment_cfg["middle_fraction"])
+        la, lb = bounds(segment_cfg["late_fraction"])
+
+        ez, emag = _segment_mean(z, ea, eb)
+        mz, mmag = _segment_mean(z, ma, mb)
+        lz, lmag = _segment_mean(z, la, lb)
+
+        eps = 1e-30
+        early_mid_db = 20.0 * np.log10(max(emag, eps) / max(mmag, eps))
+        late_mid_db = 20.0 * np.log10(max(lmag, eps) / max(mmag, eps))
+        early_mid_phase_deg = np.angle(ez / mz) * 180.0 / np.pi if abs(mz) > 0 else float("nan")
+        late_mid_phase_deg = np.angle(lz / mz) * 180.0 / np.pi if abs(mz) > 0 else float("nan")
+
+        out.append({
+            "pulse_index": int(row["pulse_index"]),
+            "start_sample": a,
+            "stop_sample_exclusive": b,
+            "center_time_s": float(row["center_time_s"]),
+            "width_us": float(row["width_us"]),
+            "early_mag": float(emag),
+            "middle_mag": float(mmag),
+            "late_mag": float(lmag),
+            "early_phase_deg": float(np.angle(ez) * 180.0 / np.pi),
+            "middle_phase_deg": float(np.angle(mz) * 180.0 / np.pi),
+            "late_phase_deg": float(np.angle(lz) * 180.0 / np.pi),
+            "early_minus_middle_db": float(early_mid_db),
+            "late_minus_middle_db": float(late_mid_db),
+            "early_minus_middle_phase_deg": float(early_mid_phase_deg),
+            "late_minus_middle_phase_deg": float(late_mid_phase_deg),
+        })
+    return out
+
+
+def save_rows_csv(path: Path, rows: list[dict]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        p.write_text("", encoding="utf-8")
+        return
+    fields = list(rows[0].keys())
+    with p.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)

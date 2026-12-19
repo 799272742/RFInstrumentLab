@@ -1,0 +1,25 @@
+# UNI-T UTS3036A 载波附近单次频谱Trace配置（载波频谱任务）。
+uni_t_uts3036a_carrier_spectrum_trace:
+  center_frequency_hz: 13.56e6
+  span_hz: 1.0e6
+  rbw_hz: 10.0e3
+  vbw_mode: "AUTO"
+  vbw_hz: null
+  reference_level_dbm: 0.0
+  input_attenuation_mode: "MANUAL"
+  input_attenuation_db: 10.0
+  preamplifier_enabled: false
+  sweep_points: 1001
+  trace_name: "TRACE1"
+  trace_type: "WRITE"
+  single_sweep: true
+  restore_instrument_settings: true
+  resume_continuous_sweep_after_capture: true
+  transfer_format: "ASCII"
+  error_query: DISABLED
+  maximum_error_reads: 20
+  save_csv: true
+  save_png: true
+  save_metadata: true
+  marker_search_half_span_hz: 100.0e3
+  notes: "低功率频谱Trace验证；不控制N5171B，不连接功放输出。"

@@ -1,0 +1,24 @@
+record_type: online_regression_observation
+project_version_under_test: V8.1.2_with_V8.1.3_step03_hotfix
+run_started_at: 2026-07-25T09:32:54+08:00
+passed_steps:
+  - step01
+  - step02
+  - step03
+  - step04
+  - step05
+  - step06
+failed_step: step07
+failed_power_point_dbm: -25.0
+failure:
+  type: false_rejection
+  source: UPO_NORMAL_short_record_fft
+  frequency_error_hz: -3832982.0
+  threshold_hz: 2000000.0
+safety_cleanup:
+  vxg_rf_off: true
+  uts_settings_restored: true
+  upo_settings_restored: true
+conclusion: >-
+  主链路与自动编排器已连续运行到Step07；失败来自短记录频率门槛，
+  不是仪器连接、射频输出或连续自动化本身。

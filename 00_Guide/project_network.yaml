@@ -1,0 +1,50 @@
+# DPD实验控制电脑、交换机、LAN仪器与本地USB仪器拓扑配置。
+project_network:
+  controller:
+    ethernet_interface_alias: 以太网
+    ipv4_addresses:
+    - address: 192.168.50.10
+      prefix_length: 24
+      subnet_mask: 255.255.255.0
+      purpose: 访问Keysight N5171B和UNI-T UTS3036A
+    - address: 169.254.95.10
+      prefix_length: 16
+      subnet_mask: 255.255.0.0
+      purpose: 访问借用的Keysight M9484C VXG自动链路本地地址
+    default_gateway: ''
+    dns_server: ''
+    campus_network_interface: WLAN
+    campus_network_notes: 校园网继续走Wi-Fi；实验有线网卡不设置默认网关。
+  switch:
+    type: 普通非网管交换机
+    dhcp_enabled: false
+    notes: 交换机只进行二层转发；同一交换机可以同时承载192.168.50.0/24和169.254.0.0/16两个IPv4子网。
+  instruments:
+    keysight_n5171b:
+      equipment_type_cn: 射频信号发生器
+      ipv4_address: 192.168.50.100
+      prefix_length: 24
+      resource: TCPIP0::192.168.50.100::inst0::INSTR
+    uni_t_uts3036a:
+      equipment_type_cn: 频谱分析仪
+      ipv4_address: 192.168.50.110
+      prefix_length: 24
+      resource: TCPIP::192.168.50.110::INSTR
+    keysight_m9484c_vxg:
+      equipment_type_cn: 矢量信号发生器
+      ipv4_address: 169.254.95.154
+      prefix_length: 16
+      resource: TCPIP0::169.254.95.154::inst0::INSTR
+      borrowed_instrument: true
+      modify_instrument_network_settings: false
+      address_persistence_note: 该地址由VXG自动配置，重启后可能变化；变化时只更新本项目YAML，不修改借用仪器网络。
+  local_usb_instruments:
+    keysight_dsox3104t:
+      equipment_type_cn: 数字示波器
+      resource: USB0::0x2A8D::0x1760::MY62164408::0::INSTR
+      connection_type: USB Device
+    uni_t_upo2104hd:
+      equipment_type_cn: 高分辨率数字示波器
+      resource: USB0::0x5656::0x0832::APH2325150005::0::INSTR
+      connection_type: USB Device
+      visa_backend: C:/Windows/System32/visa64.dll

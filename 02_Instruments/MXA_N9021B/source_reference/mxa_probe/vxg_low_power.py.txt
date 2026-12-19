@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+import pyvisa
+
+from .visa_io import open_resource, close_opened, backend_label
+
+
+@dataclass
+class VXGOpened:
+    rm: Any
+    inst: Any
+    opened: Any
+    attempts: list
+    selection: dict
+
+
+@dataclass
+class UploadedWaveform:
+    basename: str
+    file_spec: str
+    signal_prefix: str
+
+
+def _is_no_error(text: str) -> bool:
+    u = str(text).strip().upper()
+    return u.startswith("+0") or u.startswith("0,") or u == "0" or "NO ERROR" in u
+
+
+def open_vxg(cfg: dict) -> VXGOpened:
+    instr_resource = str(cfg["resource"])
+    socket_resource = str(cfg.get("socket_resource", "")).strip()
+    explicit_dll = str(cfg.get("explicit_windows_visa_library", "")).strip()
+
+    candidates = []
+    def add(resource, backend, note):
+        if not resource:
+            return
+        key = (str(resource), backend_label(backend))
+        if all((str(x["resource"]), backend_label(x["backend"])) != key for x in candidates):
+            candidates.append({"resource": resource, "backend": backend, "note": note})
+
+    add(instr_resource, cfg.get("visa_backend", "@py"), "configured VXG VXI-11")
+    if explicit_dll:
+        add(instr_resource, explicit_dll, "explicit Windows VISA DLL + VXG VXI-11")
+    add(instr_resource, None, "system default VISA + VXG VXI-11")
+    add(socket_resource, "@py", "pyvisa-py + VXG TCP socket 5025")
+    add(socket_resource, "raw_socket", "pure Python + VXG TCP socket 5025")
+
+    attempts = []
+    for cand in candidates:
+        opened = None
+        rec = {
+            "resource": cand["resource"],
+            "backend": backend_label(cand["backend"]),
+            "note": cand["note"],
+            "open_ok": False,
+            "idn_ok": False,
+            "idn": None,
+            "error": None,
+        }
+        try:
+            opened = open_resource(
+                cand["resource"],
+                backend=cand["backend"],
+                timeout_ms=int(cfg.get("timeout_ms", 30000)),
+            )
+            rec["open_ok"] = True
+            idn = str(opened.inst.query("*IDN?")).strip()
+            rec["idn"] = idn
+            text = idn.upper()
+            model_ok = str(cfg["expected_model"]).upper() in text
+            serial = str(cfg.get("expected_serial_number", "")).strip()
+            serial_ok = (not serial) or serial.upper() in text
+            rec["idn_ok"] = bool(model_ok and serial_ok)
+            if not rec["idn_ok"]:
+                raise RuntimeError(f"Unexpected VXG identity: {idn}")
+            attempts.append(rec)
+            return VXGOpened(
+                rm=opened.rm,
+                inst=opened.inst,
+                opened=opened,
+                attempts=attempts,
+                selection={
+                    "resource": cand["resource"],
+                    "backend": backend_label(cand["backend"]),
+                    "note": cand["note"],
+                    "idn": idn,
+                },
+            )
+        except Exception as exc:
+            rec["error"] = repr(exc)
+            attempts.append(rec)
+            if opened is not None:
+                close_opened(opened)
+
+    raise RuntimeError(f"VXG connection failed for all transports. Attempts={attempts}")
+
+
+def close_vxg(opened: VXGOpened | None) -> None:
+    if opened is None:
+        return
+    close_opened(opened.opened)
+
+
+def drain_errors(inst: Any, maximum: int = 30) -> list[str]:
+    out = []
+    for _ in range(int(maximum)):
+        text = str(inst.query(":SYSTem:ERRor?")).strip()
+        out.append(text)
+        if _is_no_error(text):
+            break
+    return out
+
+
+def assert_clean(inst: Any, cfg: dict, context: str) -> list[str]:
+    errors = drain_errors(inst, int(cfg.get("maximum_error_reads", 30)))
+    if not errors or not _is_no_error(errors[-1]):
+        raise RuntimeError(f"VXG SCPI error after {context}: {errors}")
+    nonzero = [x for x in errors[:-1] if not _is_no_error(x)]
+    if nonzero:
+        raise RuntimeError(f"VXG SCPI error after {context}: {errors}")
+    return errors
+
+
+def verify_identity(inst: Any, cfg: dict) -> str:
+    idn = str(inst.query("*IDN?")).strip()
+    text = idn.upper()
+    if str(cfg["expected_model"]).upper() not in text:
+        raise RuntimeError(f"VXG model mismatch: {idn}")
+    serial = str(cfg.get("expected_serial_number", "")).strip()
+    if serial and serial.upper() not in text:
+        raise RuntimeError(f"VXG serial mismatch: {idn}")
+    return idn
+
+
+def force_rf_off(inst: Any, cfg: dict) -> tuple[bool, str]:
+    ch = int(cfg["rf_channel"])
+    last = ""
+    for _ in range(max(1, int(cfg.get("cleanup_rf_off_retries", 3)))):
+        inst.write(f":SOURce:RF{ch}:OUTPut OFF")
+        last = str(inst.query(f":SOURce:RF{ch}:OUTPut?")).strip().upper()
+        if last in {"0", "OFF", "0.0"}:
+            return True, last
+        time.sleep(float(cfg.get("cleanup_retry_delay_s", 0.2)))
+    return False, last
+
+
+def build_ieee_block(payload: bytes) -> bytes:
+    n = str(len(payload)).encode("ascii")
+    return b"#" + str(len(n)).encode("ascii") + n + payload
+
+
+def upload_waveform(inst: Any, cfg: dict, payload: bytes, basename: str) -> UploadedWaveform:
+    ok, state = force_rf_off(inst, cfg)
+    if not ok:
+        raise RuntimeError(f"cannot confirm VXG RF OFF before upload: {state}")
+    file_spec = f'{cfg["waveform_msus"]}:{basename}'
+    raw = f':MMEMory:DATA "{file_spec}",'.encode("ascii") + build_ieee_block(payload) + b"\n"
+    inst.write_raw(raw)
+    if str(inst.query("*OPC?")).strip() != "1":
+        raise RuntimeError("VXG waveform upload *OPC? failed")
+    assert_clean(inst, cfg, "waveform upload")
+    prefix = f':SOURce:GROup{int(cfg["signal_group"])}:SIGNal{int(cfg["signal_index"])}'
+    return UploadedWaveform(basename=basename, file_spec=file_spec, signal_prefix=prefix)
+
+
+def configure_uploaded_waveform_off(inst: Any, cfg: dict, uploaded: UploadedWaveform) -> dict:
+    pwr = float(cfg["output_power_dbm"])
+    if pwr > float(cfg["hard_limit_dbm"]):
+        raise ValueError("VXG output power exceeds hard limit")
+    ok, state = force_rf_off(inst, cfg)
+    if not ok:
+        raise RuntimeError(f"cannot confirm VXG RF OFF before configure: {state}")
+
+    ch = int(cfg["rf_channel"])
+    p = uploaded.signal_prefix
+    commands = (
+        f"{p} OFF",
+        f":SOURce:RF{ch}:OUTPut:MODulation OFF",
+        f":SOURce:RF{ch}:DM:STATe OFF",
+        f":SOURce:RF{ch}:PULM:STATe OFF",
+        f":SOURce:RF{ch}:FREQuency:MODE CW",
+        f":SOURce:RF{ch}:POWer:MODE FIXed",
+        f':SOURce:RF{ch}:FREQuency {float(cfg["carrier_frequency_hz"]):.12g}',
+        f':SOURce:RF{ch}:POWer {pwr:.12g}',
+        f"{p}:MODE WAVeform",
+        f'{p}:WAVeform "{uploaded.file_spec}"',
+        f'{p}:WAVeform:SCLock:RATE {float(cfg["sample_rate_sps"]):.12g}',
+        f"{p}:TRIGger:TYPE CONTinuous",
+        f"{p}:TRIGger:TYPE:CONTinuous FREE",
+    )
+    for cmd in commands:
+        inst.write(cmd)
+    if str(inst.query("*OPC?")).strip() != "1":
+        raise RuntimeError("VXG waveform configure *OPC? failed")
+    errors = assert_clean(inst, cfg, "waveform configure")
+
+    readback = {
+        "rf": str(inst.query(f":SOURce:RF{ch}:OUTPut?")).strip(),
+        "frequency_hz": float(str(inst.query(f":SOURce:RF{ch}:FREQuency?")).strip()),
+        "power_dbm": float(str(inst.query(f":SOURce:RF{ch}:POWer?")).strip()),
+        "signal_mode": str(inst.query(f"{p}:MODE?")).strip(),
+        "waveform": str(inst.query(f"{p}:WAVeform?")).strip(),
+        "sample_rate_sps": float(str(inst.query(f"{p}:WAVeform:SCLock:RATE?")).strip()),
+    }
+    return {"errors": errors, "readback": readback}
+
+
+def start_uploaded_waveform(inst: Any, cfg: dict, uploaded: UploadedWaveform) -> dict:
+    ch = int(cfg["rf_channel"])
+    p = uploaded.signal_prefix
+    for cmd in (
+        f":SOURce:RF{ch}:OUTPut:MODulation ON",
+        f":SOURce:RF{ch}:DM:STATe ON",
+        f"{p} ON",
+    ):
+        inst.write(cmd)
+    if str(inst.query("*OPC?")).strip() != "1":
+        raise RuntimeError("VXG I/Q start *OPC? failed")
+    inst.write(f":SOURce:RF{ch}:OUTPut ON")
+    state = str(inst.query(f":SOURce:RF{ch}:OUTPut?")).strip().upper()
+    if state not in {"1", "ON", "1.0"}:
+        raise RuntimeError(f"VXG RF ON readback failed: {state}")
+    errors = assert_clean(inst, cfg, "RF ON")
+    return {"rf_state": state, "errors": errors}
+
+
+def stop_and_delete(inst: Any, cfg: dict, uploaded: UploadedWaveform | None) -> dict:
+    warnings = []
+    ok, initial = force_rf_off(inst, cfg)
+    ch = int(cfg["rf_channel"])
+    if uploaded is not None:
+        for cmd in (
+            f"{uploaded.signal_prefix} OFF",
+            f":SOURce:RF{ch}:OUTPut:MODulation OFF",
+            f":SOURce:RF{ch}:DM:STATe OFF",
+        ):
+            try:
+                inst.write(cmd)
+            except Exception as exc:
+                warnings.append(f"{cmd}: {type(exc).__name__}: {exc}")
+        try:
+            inst.write(f':MMEMory:DELete "{uploaded.file_spec}"')
+            inst.query("*OPC?")
+        except Exception as exc:
+            warnings.append(f"delete waveform: {type(exc).__name__}: {exc}")
+    final_ok, final = force_rf_off(inst, cfg)
+    try:
+        errors = drain_errors(inst, int(cfg.get("maximum_error_reads", 30)))
+    except Exception as exc:
+        errors = [f"ERROR_QUERY_FAILED:{type(exc).__name__}:{exc}"]
+    return {
+        "rf_off_confirmed": bool(ok or final_ok),
+        "initial_state": initial,
+        "final_state": final,
+        "errors": errors,
+        "warnings": warnings,
+    }

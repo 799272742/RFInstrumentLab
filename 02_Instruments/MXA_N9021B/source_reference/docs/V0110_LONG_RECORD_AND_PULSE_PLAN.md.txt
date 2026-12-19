@@ -1,0 +1,59 @@
+# V0.1.10设计：100 ms普通Waveform与1 kHz多周期脉冲
+
+## Step08
+
+目的：先确认普通IQ Waveform在2 MSa/s下可以稳定下载100 ms，而不是一开始就引入Recording或Fast Capture。
+
+三级：
+- 10 ms：20,001 complex
+- 50 ms：100,001 complex
+- 100 ms：200,001 complex
+
+Step08全程RF OFF，只验证：
+- Sample Rate
+- Digital IF BW
+- Measurement Time
+- Aperture
+- Waveform1 metadata
+- Waveform0完整点数和二进制传输
+
+如果100 ms PASS，则已经覆盖100个1 kHz周期，足以进入当前脉冲论文的多周期数据采集。
+
+## Step09
+
+使用M9484C的I/Q文件循环产生：
+- PRF 1 kHz
+- Period 1 ms
+- Duty 25%
+- ON 250 μs
+- fs 2 MSa/s
+- 2000 samples/period
+- 500 ON samples
+- 1500 OFF samples
+- amplitude 0.45
+- VXG −30 dBm
+
+N9021B：
+- 2 MSa/s
+- 100 ms
+- expected 200,001 complex samples
+
+采集窗不触发同步，允许边界partial pulse，只统计完整pulse。
+
+资格指标：
+- complete pulses ≥98
+- median period error ≤2 μs
+- period std ≤2 μs
+- median duty error ≤0.01
+- ON/OFF contrast ≥25 dB
+- ON magnitude CV ≤5%
+
+脉冲相位趋势只记录，不做硬PASS门槛，因为VXG和MXA自由运行可能存在微小残余频偏。
+
+## Recording / Fast Capture
+
+V0.1.10暂不启动。
+只有以下情况才进入：
+1. 普通Waveform 100 ms失败；
+2. 后续确实需要秒级连续记录；
+3. 需要大量重复触发/更高吞吐。

@@ -1,0 +1,19 @@
+# Keysight DSO-X 3104T 示波器连接和硬件身份配置。
+keysight_dsox3104t_instrument:
+  enabled: true
+  manufacturer: "Keysight"
+  equipment_type_cn: "数字示波器"
+  model: "DSO-X 3104T"
+  expected_idn_contains: "DSO-X 3104T"
+  serial_number: "MY62164408"
+  firmware_version: "07.56.2022120226"
+  connection_type: "USB_DEVICE"
+  resource: "USB0::0x2A8D::0x1760::MY62164408::0::INSTR"
+  visa_backend: "C:/Windows/System32/visa64.dll"
+  timeout_ms: 10000
+  connection_verified: true
+  analog_channels: 4
+  bandwidth_hz: 1.0e9
+  max_sample_rate_sps: 5.0e9
+  max_memory_points: 4000000
+  notes: "外壳印有MSO-X 3102A，但*IDN?、Connection Expert、序列号和4通道结构均确认实际为DSO-X 3104T。"

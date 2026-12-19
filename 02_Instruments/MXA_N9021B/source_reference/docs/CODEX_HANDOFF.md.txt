@@ -1,0 +1,76 @@
+# Codex接续调试
+
+不要从头重构。依次阅读README、PROJECT_BACKGROUND、REFERENCES、最新results。
+
+- Step00失败：只处理VISA资源/后端，不要先改SCPI。
+- Step01部分查询失败：正常，利用*OPT?、INST:CAT?、SYST:ERR?建立真实能力表。
+- Step02失败：只修Spectrum模式和Trace查询。
+- Step03失败：重点看当前模式、License、每条候选命令后的错误队列，以及返回是否为IEEE binary block。只修改IQ层。
+
+最终正式DPD采集至少要输出：complex_iq、sample_rate_hz、record_length_s、center_hz、host timestamp、完整SCPI配置快照。
+
+
+## 2026-08-11 / V0.1.9新增冻结
+
+Step06真实N9021B结果：
+- 125 kSa/s实际125 kSa/s，Digital IF BW 100 kHz；
+- 1 MSa/s实际1 MSa/s，Digital IF BW 800 kHz；
+- 2 MSa/s实际2 MSa/s，Digital IF BW 1.6 MHz；
+- `Digital IF BW / Sample Rate ≈ 0.8`只作为MY64162020/A.40.09/BASIC Waveform当前状态的实测耦合；
+- 绝不能解释成“实际采样率只有设置值的80%”；
+- APERture在INIT前可能暂时保留旧值，正式时间轴只看INIT/FETCH后的SRATe、APERture、Waveform1 sample time与点数联合结果。
+
+V0.1.9下一步固定链路：
+`M9484C VXG -> 黑色2.4 mm线 -> 粉色细线 -> 转接头 -> N9021B`
+无功放，−30 dBm，2 MSa/s，4096点确定性带限复杂I/Q，±300 kHz，占用总带宽约600 kHz。
+新增Step07用于真实复杂I/Q端到端保真度资格验证。
+
+
+## 2026-08-11 / V0.1.10
+
+Step07真机最终PASS：
+`PASS_FOR_DPD_DATA_ACQUISITION`
+
+关键：
+- corr 0.9999490891
+- NMSE −39.9217 dB
+- EVM 1.0091%
+- orientation normal
+- 2 MSa/s / 1.6 MHz DIF BW / 3001 complex samples
+- sample-rate error 0.1502 ppm
+- RF cleanup final=0
+
+基础复杂I/Q能力已冻结，不再重复Step07。
+
+当前新增：
+- Step08：RF OFF下2 MSa/s普通Waveform 10/50/100 ms长记录；
+- Step09：M9484C产生1 kHz、25% duty、2 MSa/s脉冲，N9021B采100 ms并自动分割完整pulse。
+
+运行顺序：Step08 PASS后再Step09。
+
+
+## 2026-08-11 / V0.1.11
+
+Step07/08/09已经真机PASS。
+V0.1.11当前唯一新任务是：
+`step10_dpd_pair_alignment_dataset_qualification.py`
+
+目的：
+在加PA之前冻结每个Run自动x/y对齐与标准训练dataset schema。
+
+参考：
+32768 points @2 MSa/s = 16.384 ms unique period。
+N9021B：
+10 ms @2 MSa/s = 20001 complex points。
+安全令牌：
+`START_V0111_ALIGNMENT_RF`
+
+source_start_samples是自由运行参考播放位置与链路延时的合成映射，不称为absolute physical delay。
+
+默认训练pair：
+x_aligned + y_aligned_physical。
+y_affine_normalized只作为可选归一化/QA。
+raw永远保留。
+
+未来温度：
+正式大规模训练优先1 fps，短5 fps只用于验证1 fps信息损失。

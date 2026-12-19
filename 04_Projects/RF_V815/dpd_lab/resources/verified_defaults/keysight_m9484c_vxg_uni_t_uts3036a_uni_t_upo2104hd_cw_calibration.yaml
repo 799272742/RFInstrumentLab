@@ -1,0 +1,125 @@
+# 三仪器CW联合验证：Keysight M9484C VXG、UNI-T UTS3036A与UNI-T UPO2104HD
+# 三仪器低功率CW幅度交叉校准。
+#
+# 正式链路：
+#   VXG RF OUT 1
+#   → C_TX1（黑色2.4 mm同轴线）
+#   → C_TX2（粉色细同轴线）
+#   → S0二路功分器输入
+#   ├─ S0-A → CA → UTS3036A RF INPUT
+#   └─ S0-B → CB（BNC同轴线）→ UPO2104HD CH3
+#
+# 本步骤不连接功率放大器。所有RF许可均为本工作流独立开关，
+# 不再与VXG与UTS联合CW验证、VXG I/Q或project_safety.yaml共享人工确认状态。
+keysight_m9484c_vxg_uni_t_uts3036a_uni_t_upo2104hd_cw_calibration:
+  step_label: "三仪器CW联合验证"
+  carrier_frequency_hz: 13.56e6
+  vxg_rf_channel: 1
+  output_power_dbm: -20.0
+  settle_time_s: 0.8
+
+  # 四重安全确认：必须全部为false或全部为true。
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+
+  # 固定链路编号。转接头不编号；正式链路只记录线缆和设备端口。
+  chain_ids:
+    vxg_output_cable: "C_TX1"
+    vxg_output_cable_description: "VXG端口出来的黑色2.4 mm同轴线"
+    downstream_cable: "C_TX2"
+    downstream_cable_description: "连接在C_TX1之后的粉色细同轴线"
+    excitation_path: "TX0"
+    excitation_path_definition: "TX0 = C_TX1 + C_TX2"
+    splitter: "S0"
+    analyzer_branch: "S0-A + CA"
+    scope_branch: "S0-B + CB"
+    analyzer_instrument: "UNI-T UTS3036A RF INPUT"
+    scope_instrument: "UNI-T UPO2104HD CH3"
+
+  # 2026-07-23同一实验时段内的实测参考值。
+  # 这些值仅用于结果提示和一致性检查，不替代本次真实测量。
+  known_reference:
+    direct_tx0_mean_offset_db: -0.272
+    analyzer_branch_added_loss_db: 3.274
+    scope_branch_temporary_adapter_added_loss_db: 2.749
+    scope_branch_minus_analyzer_branch_db: 0.525
+    manual_joint_check_analyzer_power_dbm: -23.57
+    notes: >-
+      B支路2.749 dB是在CB末端增加临时BNC转SMA转接头后接入UTS3036A得到；
+      正式UPO支路不包含该临时转接头，因此三仪器CW联合验证必须以UPO下载波形的实际Vrms为准。
+
+  # UTS3036A载波精扫。
+  spectrum_center_frequency_hz: 13.56e6
+  spectrum_span_hz: 1.0e6
+  spectrum_rbw_hz: 10.0e3
+  spectrum_vbw_mode: "AUTO"
+  spectrum_reference_level_dbm: 0.0
+  spectrum_input_attenuation_mode: "MANUAL"
+  spectrum_input_attenuation_db: 10.0
+  spectrum_preamplifier_enabled: false
+  spectrum_sweep_points: 1001
+  spectrum_trace_name: "TRACE1"
+  spectrum_trace_type: "WRITE"
+  spectrum_marker_search_half_span_hz: 100.0e3
+
+  # UPO2104HD短记录。NORMal时间轴只作辅助频率预览，不作为DPD训练时间轴。
+  scope_channel: 3
+  scope_input_load_ohm: 50
+  scope_coupling: "DC"
+  scope_probe_ratio: "1X"
+  scope_bandwidth_limit: "FULL"
+  scope_vertical_scale_v_per_div: 0.01
+  scope_vertical_offset_v: 0.0
+  scope_timebase_scale_s_per_div: 5.0e-8
+  scope_timebase_offset_s: 0.0
+  scope_acquisition_type: "NORMal"
+  scope_memory_depth: "25K"
+  scope_acquisition_settle_s: 0.5
+  scope_waveform_mode: "NORMal"
+  scope_word_byte_order: "little"
+  scope_disable_other_analog_channels: true
+
+  # UPO短记录有效性门槛。与Step03真机回归后的判据保持一致。
+  scope_minimum_raw_unique_count: 8
+  scope_maximum_invalid_word_sentinel_fraction: 0.05
+  scope_minimum_valid_peak_to_peak_v: 0.001
+  scope_minimum_valid_ac_rms_v: 0.0002
+  scope_maximum_frequency_error_hz: 2000000.0
+  # 约1 μs的NORMAL短记录只用于幅度与数据有效性检查；
+  # 载波频率由同一步骤中的UTS3036A精细频谱负责，不以UPO短记录FFT作门槛。
+  scope_validate_carrier_frequency: false
+  scope_reset_normal_waveform_window: true
+
+  # 幅度计算和判据。
+  calculation_load_ohm: 50.0
+  minimum_scope_points: 500
+  maximum_scope_dc_offset_v: 0.01
+  maximum_scope_vertical_utilization: 0.90
+  minimum_scope_vertical_utilization: 0.05
+  maximum_abs_scope_vs_analyzer_branch_corrected_error_db: 1.0
+  fail_on_amplitude_error: false
+
+  # 保存与恢复。
+  restore_uts3036a_settings: true
+  restore_upo2104hd_settings: true
+  resume_upo2104hd_after_capture: true
+  save_uts_trace_raw_text: true
+  save_uts_trace_csv: true
+  save_uts_trace_png: true
+  save_upo_raw_npy: true
+  save_upo_npz: true
+  save_upo_preview_csv: true
+  save_upo_screen_png: true
+  save_summary_csv: true
+  save_summary_png: true
+  save_metadata: true
+
+  error_query_vxg: ":SYSTem:ERRor?"
+  error_query_uts3036a: DISABLED
+  maximum_error_reads: 30
+
+  network_notes: >-
+    UTS3036A每次重启后可能出现子网掩码0.0.0.0。程序不会自动修改仪器网络设置；
+    连接失败时应人工确认IP为192.168.50.110且子网掩码正确。

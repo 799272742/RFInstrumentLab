@@ -1,0 +1,62 @@
+step:
+  id: step02
+  name: uts3036a
+  active_task: carrier_spectrum
+run:
+  mode: dry_run
+common:
+  center_frequency_hz: 13560000.0
+  input_attenuation_db: 10.0
+  preamplifier_enabled: false
+tasks:
+  carrier_spectrum:
+    span_hz: 1000000.0
+    rbw_hz: 10000.0
+    sweep_points: 1001
+  harmonic_measurement:
+    harmonic_orders:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+  stability_measurement:
+    repeat_count: 10
+    interval_s: 0.2
+  iq_record_scan:
+    output_power_dbm: -25.0
+    scan_matrix:
+      span_hz:
+      - 10000000.0
+      - 5000000.0
+      - 2000000.0
+      - 1000000.0
+      rbw_hz:
+      - 100000.0
+      - 30000.0
+      - 10000.0
+    recommended_validation_repetitions: 3
+  periodic_iq_alignment:
+    output_power_dbm: -25.0
+    capture_repetitions: 10
+    minimum_normalized_correlation: 0.995
+    maximum_nmse_db: -20.0
+    maximum_evm_percent: 10.0
+  unique_iq_alignment:
+    output_power_dbm: -25.0
+    capture_repetitions: 10
+    reference_sample_count: 4096
+    reference_sample_rate_sps: 2000000.0
+    minimum_normalized_correlation: 0.98
+    maximum_nmse_db: -15.0
+    maximum_evm_percent: 18.0
+    minimum_position_psr_db: 4.0
+safety:
+  allow_nonvolatile_upload: false
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  uts_iq_option_active_confirmed: false
+  uts_network_checked: false
+  manual_escape_after_run_confirmed: false

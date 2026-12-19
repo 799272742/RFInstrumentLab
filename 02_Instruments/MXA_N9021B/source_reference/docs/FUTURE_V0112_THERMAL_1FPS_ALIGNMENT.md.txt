@@ -1,0 +1,43 @@
+# V0.1.12预留：RF与1 fps温度矩阵的双时间尺度关联
+
+V0.1.11只解决RF域x[n]和y[n]的精确对齐。
+
+后续温度默认采用1 fps作为正式大规模训练速率。
+理由：
+- PA空间温度场变化远慢于1 kHz pulse；
+- JPEG/视频帧转温度矩阵存在处理成本；
+- 1 fps已经对应每秒一个热状态；
+- 一个100 ms RF window内部已有100个1 kHz pulse。
+
+建议先做一组短5 fps动态热视频：
+冷态→RF ON→升温→稳态→RF OFF→冷却。
+然后离线每5帧取1帧，比较：
+- Tmax
+- Tmean
+- hotspot位置
+- 温度矩阵差异
+- 后续GNN embedding差异
+
+若差异很小，正式数据统一1 fps。
+
+最终关联关系：
+
+Thermal frame T_k（约1 s一个）
+        ↓
+thermal/GNN state z_T,k
+        ↓
+关联一个或多个100 ms RF windows
+        ↓
+每个RF window内部：
+x[n]和y[n]仍按V0.1.11方法做sample级自动对齐
+
+所以：
+RF x/y同步精度：sample/fractional-sample级
+RF/thermal同步精度：慢尺度0.1~1 s级
+
+V0.1.11 manifest已经预留：
+thermal_video_id
+thermal_frame_id
+thermal_time_s
+rf_window_center_wall_time
+thermal_rf_offset_s

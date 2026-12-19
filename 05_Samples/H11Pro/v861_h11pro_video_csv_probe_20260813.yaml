@@ -1,0 +1,45 @@
+status: PASS_REAL_USER_CSV
+date: '2026-08-13'
+purpose: Freeze H11Pro vendor video-export CSV parser format for V8.6.1 transitional
+  thermal workflow.
+source_file_name: 60ae6190-5368-46fb-91ce-9a073bcc0b3b.csv
+source_sha256: cb222d39f1d3325b2e773c796cc0d6b7a42b790bf145f68c6a35836ee73bba9e
+temperature_unit: Celsius / 摄氏度
+valid_frame_count: 8
+rejected_frame_count: 0
+geometry:
+  image_width_px: 144
+  image_height_px: 192
+  csv_rows_per_frame: 192
+  csv_columns_per_row: 144
+  numpy_shape:
+  - 192
+  - 144
+time_fields:
+  formal_wall_clock_prefix: 'time:'
+  secondary_elapsed_prefix: 'absolute time:'
+  start: '2026-08-04T17:48:51.154000+08:00'
+  end: '2026-08-04T17:48:58.159000+08:00'
+  median_frame_period_s: 1.000999927520752
+  min_frame_period_s: 1.0
+  max_frame_period_s: 1.001000165939331
+temperature_observed_c:
+  min: 20.899999618530273
+  max: 30.100000381469727
+alignment_smoke:
+  rf_center_time: '2026-08-04T17:48:54.500000+08:00'
+  nearest_frame: REALCSV_SMOKE_T000003
+  thermal_dt_s: 0.34400010108947754
+  previous_frame: REALCSV_SMOKE_T000003
+  next_frame: REALCSV_SMOKE_T000004
+  interp_alpha: 0.3436563876756908
+  status: PASS
+formal_policy:
+- Current experiments use H11Pro vendor video recording; no DPD_Lab camera control
+  is required.
+- After experiment, manually export CSV and place it under datasets/thermal/manual_video_exports/<parent_run_id>/csv_inbox/.
+- 'CSV internal time: wall-clock timestamp is formal for RF alignment; file mtime
+  is not formal.'
+- Keep all available thermal frames; downsample only at training stage if needed.
+- Future automatic photo/JPEG parser adapter remains compatible and will be integrated
+  after its long-run interface is frozen.

@@ -1,0 +1,55 @@
+record_type: verified_receiver_capability
+receiver: N9021B
+source_project: MXA_N9021B_DPD_Probe_V0_1_12_3_FINAL
+verification_date: '2026-08-12'
+instrument:
+  vendor: Keysight Technologies
+  model: N9021B
+  serial_number: MY64162020
+  instrument_software: A.40.09
+  resource: TCPIP0::169.254.227.190::inst0::INSTR
+  scpi_socket_resource: TCPIP0::169.254.227.190::5025::SOCKET
+capabilities:
+  spectrum_trace: PASS
+  complex_iq_download: PASS
+  sample_rate_2msa_per_s: PASS
+  waveform_100ms_200001_complex: PASS
+  pulse_1khz_100_cycles: PASS
+  complex_iq_fidelity: PASS
+  x_y_auto_alignment: PASS
+  standard_dataset: PASS
+  shared_10mhz_reference: PASS
+  direct_absolute_power_calibration: PASS
+  direct_complex_response_calibration: PASS
+  rf_cleanup: PASS
+  reference_restore_internal: PASS
+shared_10mhz:
+  connection: N9021B 10 MHz OUT -> REF_CLK_01 -> M9484C Ref In
+  master: N9021B
+  slave: M9484C
+  correlation: 0.9999667329768444
+  nmse_db: -41.76963287746673
+  evm_percent: 0.8157043983199028
+  residual_cfo_hz: 0.0036238460462460187
+  sample_rate_error_ppm: -0.014010312243684098
+  cleanup_restores_vxg_internal: true
+direct_chain:
+  connection: M9484C RF OUT1 -> C_TX1 -> C_TX2 -> N9021B RF Input
+  adapter_present: false
+  absolute_power_offset_definition: MXA measured dBm - VXG set dBm
+  absolute_power_mean_offset_db: -10.794289018
+  absolute_power_median_offset_db: -10.80386353
+  absolute_power_std_db: 0.043211910550630894
+  magnitude_peak_to_peak_ripple_db: 0.07893171658396625
+  magnitude_rms_ripple_db: 0.011540242317567975
+  phase_residual_peak_to_peak_deg: 0.4260227090825748
+  phase_residual_rms_deg: 0.06493499242082347
+  note: 约-10.8 dB是当前固定直通链端到端偏差，不归因于VXG单机。
+formal_role_v850:
+  current_primary_feedback_receiver: true
+  continuous_dpd: true
+  pulse_1khz: true
+  pulse_10khz: true
+  preferred_sample_rate_sps: 2000000.0
+  preferred_capture_time_s: 0.1
+  preferred_complex_points: 200001

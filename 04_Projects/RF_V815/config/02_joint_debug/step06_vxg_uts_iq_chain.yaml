@@ -1,0 +1,18 @@
+step:
+  id: step06
+  name: vxg_uts_iq_chain
+  active_task: unique_iq_acceptance
+run:
+  mode: dry_run
+workflow:
+  capture_repetitions: 3
+  output_power_dbm: -25.0
+safety:
+  allow_nonvolatile_upload: false
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  uts_iq_option_active_confirmed: false
+  uts_network_checked: false
+  manual_escape_after_run_confirmed: false

@@ -1,0 +1,70 @@
+# N9021B IQ下载手册检索结论（2026-08-11）
+
+## 1. 正确文档族
+N9021B属于X-Series multi-touch signal analyzer，IQ Analyzer (Basic)使用N9060系列IQ Analyzer文档族。
+
+Keysight官方当前文档：
+- N9060-90042, 2025-12-02:
+  IQ Analyzer Mode User's & Programmer's Reference
+  For N9060C/E XSA IQ Analyzer Mode.
+- N9060-90043, 2026-06-01:
+  IQ Analyzer Mode User's & Programmer's Reference (Simplified UI).
+
+历史兼容文档：
+- N9060-90029, 2018-12-02:
+  X-Series Signal Analyzer IQ Analyzer Mode User's and Programmer's Reference
+  Explicitly covers PXA / MXA / EXA / CXA / MXE.
+
+## 2. 已确认之前误用的文档
+`TRACe:WAVeform:RAWiq?`
+`SENSe:MEASure:SRATe?`
+等命令的在线命令页属于Keysight FieldFox Programming Guide。
+
+它们不能直接当作N9021B multi-touch XSA的SCPI依据。
+
+真实N9021B A.40.09已经返回-113 Undefined Header，故项目永久移除。
+
+## 3. A.40.x版本非常关键
+Keysight X-Series Essential Software release notes说明：
+- A.40.05在IQ Analyzer (Basic)的Spectrum与Waveform测量中新增generic trace menu；
+- A.39/A.38版本持续修复IQ Waveform；
+- SCPI Recorder早在A.35/A.36附近已经存在；
+- SCPI Recorder支持Show SCPI Command；
+- 后续版本支持将SCPI Recording直接保存为Python脚本；
+- Release notes还明确提到CONF、INIT、READ、MEAS帮助主题。
+
+用户机器A.40.09处在这一multi-touch软件代际。
+
+因此：
+1. BASIC/WAV路径是正确主线；
+2. generic trace应该值得实测；
+3. 若READ/FETCH数据命令不能直接从网页索引恢复，应优先使用本机SCPI Recorder，而不是继续猜。
+
+## 4. 当前工程策略
+V0.1.5：
+- 删除所有FieldFox-only命令；
+- 保留真实N9021B确认过的：
+  INST:SEL BASIC
+  CONF:WAV
+  FREQ:CENT 13.56 MHz
+- 探测X-Series READ/FETCH waveform family；
+- 使用REAL,32 IEEE binary block读取；
+- 另外探测`TRAC:DATA? TRACE1`作为A.40.05 generic trace fallback；
+- 所有未确认命令短超时；
+- 若失败，立即转SCPI Recorder。
+
+## 5. SCPI Recorder现场恢复法
+在N9021B前面板：
+1. 进入IQ Analyzer (Basic)；
+2. 进入Waveform measurement；
+3. 打开System Settings -> SCPI Recording；
+4. 启用Continuous SCPI Recording，或对参数右键选择Show SCPI Command / Add to SCPI Recorder；
+5. 依次人工操作：
+   - center frequency = 13.56 MHz
+   - analysis bandwidth
+   - measurement time
+   - single acquisition
+   - 保存/导出Waveform或IQ data
+6. 把SCPI Recorder生成的命令保存成TXT/Python，或直接拍照/复制给网页版ChatGPT。
+
+这是确定A.40.09精确SCPI的最高可靠路径。

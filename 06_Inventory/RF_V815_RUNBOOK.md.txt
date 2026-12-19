@@ -1,0 +1,54 @@
+# 交接副本默认 dry_run，以下原始记录的现场开关描述不适用。请先看项目根目录的 README。
+
+# V8.1.5运行手册
+
+## 单步运行
+
+1. 保持目标YAML为`dry_run`并先执行一次；
+2. 检查固定物理链路和50 Ω终端；
+3. 真机时只修改对应YAML的`run.mode`与安全确认；
+4. 运行同编号Python入口；
+5. 结束后确认VXG RF为OFF，并检查结果目录中的元数据。
+
+## Step01～Step09自动回归
+
+```powershell
+python workflows\run_main_chain_step01_to_step09.py
+```
+
+V8.1.5中的工作流YAML已经配置为从Step01开始的`live_low_power`真机执行，十一项固定链路确认均为`true`。无需再次修改YAML；运行命令前必须人工复核固定链路、50 Ω终端、UTS网络与功率放大器断开状态。编排器会生成临时配置，不改写各Step正式YAML。
+
+需要仅做软件检查时，应先把工作流YAML复制为个人测试版本，再将`workflow.mode`改为`dry_run`，不要覆盖V8.1.5交付执行配置。
+
+自动回归期间：
+
+- 每一步在独立子进程中执行；
+- 启动前和每一步结束后都强制关闭并回读VXG RF；
+- 任一步执行、质量或RF安全失败即停止；
+- Step03依次运行`short_capture`和`raw_500k`；
+- UTS本地模式恢复提示延迟到全部任务结束，最后统一按一次实体Esc；
+- 总清单、状态YAML、CSV、Markdown和控制台日志写入`results/00_workflows`。
+
+## 紧急关闭VXG RF
+
+```powershell
+python tools\emergency_rf_off.py
+```
+
+
+## 从失败步骤恢复
+
+在`config\workflows\main_chain_step01_to_step09.yaml`中设置：
+
+```yaml
+workflow:
+  mode: live_low_power
+  start_from_step: step04
+```
+
+编排器仍保留完整九个任务定义，但只执行指定步骤及其后的步骤。每次恢复前都会先强制关闭并回读VXG RF。
+
+
+## Step03判据说明
+
+`short_capture`用于快速确认UPO数据出口、波形存在性和码字有效性。其约1 μs NORMAL记录的FFT频率只保存为诊断值，不作为通过门槛。`raw_500k`使用1.6 ms长记录承担13.56 MHz载波频率验收。完整回归必须同时完成两项，不能只运行短记录后认定Step03通过。

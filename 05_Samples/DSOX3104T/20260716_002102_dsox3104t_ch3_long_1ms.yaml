@@ -1,0 +1,140 @@
+run_id: 20260716_002102_dsox3104t_ch3_long_1ms
+step: Step03_DSOX3104T_Single_Channel_Long_Record
+start_time: '2026-07-16T00:21:02'
+status: success
+instrument:
+  resource: USB0::0x2A8D::0x1760::MY62164408::0::INSTR
+  visa_backend: C:/Windows/System32/visa64.dll
+  timeout_ms: 10000
+  expected_idn_contains: DSO-X 3104T
+profile:
+  name: long_1ms
+  channel: 3
+  carrier_frequency_hz: 13560000.0
+  timebase_scale_s_per_div: 0.0001
+  requested_points: 1000000
+  save_full_csv: true
+  save_npz: true
+  save_raw_binary: true
+  save_preview_csv: true
+  save_png: true
+  preview_points: 20000
+  fft_points: 1048576
+  zoom_cycles: 10
+  maximum_harmonic: 5
+  sample_rate_warning_sps: 500000000.0
+  transfer_timeout_ms: 120000
+  visa_chunk_size_bytes: 20971520
+  disable_other_analog_channels: true
+  resume_run_after_capture: true
+  restore_instrument_settings: true
+  expected_idn_contains: DSO-X 3104T
+  metadata_fields:
+    experiment_stage: vsg_arrival_preparation
+    source_waveform_type: continuous_wave
+    source_waveform_id: n5171b_cw_13p56MHz
+    signal_role: scope_long_record_validation
+    feedback_role: future_pa_forward_output
+    coupler_coupling_db: null
+    external_attenuation_db: null
+    notes: 当前仅进行低功率长记录验证；功放输出不得直接接入示波器。
+user_metadata:
+  experiment_stage: vsg_arrival_preparation
+  source_waveform_type: continuous_wave
+  source_waveform_id: n5171b_cw_13p56MHz
+  signal_role: scope_long_record_validation
+  feedback_role: future_pa_forward_output
+  coupler_coupling_db: null
+  external_attenuation_db: null
+  notes: 当前仅进行低功率长记录验证；功放输出不得直接接入示波器。
+identity:
+  idn: KEYSIGHT TECHNOLOGIES,DSO-X 3104T,MY62164408,07.56.2022120226
+  model_match: true
+original_state:
+  timebase_mode: MAIN
+  timebase_scale_s_per_div: 2.0e-08
+  timebase_position_s: 0.0
+  trigger_sweep: AUTO
+  acquisition_type: NORM
+  channel_display:
+    '1': 0
+    '2': 0
+    '3': 1
+    '4': 0
+channel_metadata:
+  display: '1'
+  scale_v_per_div: +50E-03
+  offset_v: '+1.750E-03'
+  coupling: DC
+  input_impedance: FIFT
+  probe_ratio: '+1.0000000E+00'
+  bandwidth_limit: '0'
+acquisition:
+  digitize_opc: '1'
+  digitize_elapsed_s: 0.46418040000000005
+  hardware_sample_rate_sps: 1250000000.0
+  hardware_acquisition_points: 1250000
+  timebase_scale_s_per_div: 0.0001
+  timebase_position_s: 0.0
+transfer:
+  points_mode: MAX
+  format: BYTE
+  unsigned: '1'
+  maximum_transferable_points: 1250000
+  requested_points_command: :WAVeform:POINts 1000000
+  instrument_points_setting: 625000
+  preview_csv_points: 20000
+preamble:
+  format_code: 0
+  acquisition_type_code: 0
+  points: 625000
+  average_count: 1
+  x_increment_s: 1.6e-09
+  x_origin_s: -0.000500047775
+  x_reference: 0.0
+  y_increment_v: 0.00201005
+  y_origin_v: 0.00175
+  y_reference: 128.0
+metrics:
+  downloaded_points: 625000
+  time_start_s: -0.000500047775
+  time_end_s: 0.0004999506250000001
+  duration_s: 0.0009999984000000001
+  hardware_sample_rate_sps: 1250000000.0
+  transfer_sample_rate_sps: 624999999.9986296
+  minimum_sample_rate_for_harmonics_sps: 135600000.0
+  harmonic_nyquist_pass: true
+  voltage_min_v: -0.08468215000000001
+  voltage_max_v: 0.08416205000000002
+  voltage_peak_to_peak_v: 0.16884420000000003
+  voltage_mean_v: -0.00018570066255999893
+  voltage_rms_v: 0.05670579812797431
+  raw_code_min: 85
+  raw_code_max: 169
+  hole_count: 0
+  hole_ratio: 0.0
+  clipped_low_count: 0
+  clipped_high_count: 0
+  clipped_ratio: 0.0
+  estimated_frequency_hz: 13559989.784507584
+  frequency_error_hz: -10.21549241617322
+  estimated_cycle_count: 13559.96808852393
+  fft_points: 625000
+  fft_frequency_resolution_hz: 999.9999999978073
+  download_elapsed_s: 0.16392659999999992
+  usb_payload_rate_bytes_per_s: 3812682.0174395144
+files:
+  raw_binary: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\raw\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_raw_codes.bin
+  npz: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\raw\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_waveform_full.npz
+  full_csv: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\raw\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_waveform_full.csv
+  preview_csv: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\raw\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_waveform_preview.csv
+  preamble_yaml: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\raw\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_preamble.yaml
+  overview_png: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\figures\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_waveform_overview.png
+  zoom_png: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\figures\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_waveform_zoom.png
+  spectrum_png: D:\Codex WorkSpace\DPD\DPD_Lab_YAML_Framework\results\figures\dsox3104t\20260716_002102_dsox3104t_ch3_long_1ms\channel3_spectrum_preview.png
+warnings: []
+error: ''
+historical_errors: []
+final_scpi_errors: []
+end_time: '2026-07-16T00:21:10'
+exit_code: 0

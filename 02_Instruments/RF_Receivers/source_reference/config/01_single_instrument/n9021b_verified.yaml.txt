@@ -1,0 +1,87 @@
+receiver:
+  id: n9021b
+  status: VERIFIED_PRIMARY_CURRENT_BORROWED_PERIOD
+  source_acceptance_project: MXA_N9021B_DPD_Probe_V0_1_12_3_FINAL
+  resource: TCPIP0::169.254.227.190::inst0::INSTR
+  scpi_socket_resource: TCPIP0::169.254.227.190::5025::SOCKET
+  explicit_windows_visa_library: C:/Windows/System32/visa64.dll
+  visa_backend_candidates:
+  - C:/Windows/System32/visa64.dll
+  - default
+  - '@py'
+  - raw_socket
+  timeout_ms: 5000
+  long_timeout_ms: 30000
+  binary_timeout_ms: 60000
+  expected_vendor: KEYSIGHT
+  expected_model: N9021B
+  expected_serial_number: MY64162020
+  expected_instrument_software: A.40.09
+  _notes:
+  - 连接后必须用*IDN?匹配型号和序列号才接受当前backend。
+  - 系统VISA不可用时允许回退到pyvisa-py VXI-11或官方SCPI Socket 5025。
+waveform_iq:
+  center_frequency_hz: 13560000.0
+  sample_rate_sps: 2000000.0
+  capture_time_s: 0.1
+  expected_complex_points: 200001
+  if_path_auto: true
+  minimum_digital_if_bw_hz: 1000000.0
+  mechanical_attenuation_db: 20.0
+  preamplifier_enabled: false
+  metadata_query: FETCh:WAVeform1?
+  iq_query: FETCh:WAVeform0?
+  transfer_format: REAL,32
+  byte_order: NORMal
+  is_big_endian: true
+  _notes:
+  - Waveform0为I0,Q0,I1,Q1交织，单位V。
+  - 2 MSa/s与100 ms / 200001 complex已真机通过。
+  - 实际Digital IF BW约为0.8×Sample Rate是当前仪器耦合关系，不是采样率修正系数。
+shared_reference:
+  enabled_for_formal_runs: true
+  topology_id: borrowed_n9021b_master
+  connection: N9021B 10 MHz OUT -> REF_CLK_01 -> M9484C Ref In
+  frequency_hz: 10000000.0
+  vxg_external_locking_range: WIDE
+  wait_timeout_s: 35.0
+  poll_interval_s: 0.5
+  restore_vxg_internal_after_run: false
+  _notes:
+  - 当前借用期由N9021B提供10 MHz master。
+  - V8.7.12正式Pulse Main Pilot采用Strategy A：R1/R2/R3期间保持EXT 10 MHz；只在整个campaign结束/拆线前显式恢复INT。
+  - DPD_Lab只依赖抽象的10 MHz master/slave拓扑，不把长期系统写死为必须使用N9021B。
+  - 共享参考不替代每个Run的sample/fractional-sample x/y自动对齐。
+alignment:
+  sample_rate_search_relative: 0.0001
+  sample_rate_coarse_grid_points: 9
+  residual_frequency_search_hz: 2000.0
+  psr_exclusion_samples: 64
+  optimizer_max_iterations: 320
+  optimizer_tolerance: 1.0e-08
+  optimizer_start_count: 3
+  interpolation_order: 3
+  quality_thresholds:
+    minimum_correlation: 0.995
+    maximum_nmse_db: -25.0
+    maximum_evm_percent: 5.0
+    maximum_abs_sample_rate_error_ppm: 50.0
+dataset:
+  edge_trim_samples: 128
+  split_mode: contiguous_no_shuffle
+  train_fraction: 0.7
+  validation_fraction: 0.15
+  test_fraction: 0.15
+  default_training_channels:
+  - x_aligned
+  - y_aligned_physical
+  qa_only_channel: y_affine_normalized
+direct_chain_calibration:
+  status: PASS
+  chain: M9484C RF OUT1 -> C_TX1 -> C_TX2 -> N9021B RF Input
+  mean_offset_db: -10.794289018
+  median_offset_db: -10.80386353
+  offset_std_db: 0.043211910550630894
+  magnitude_peak_to_peak_ripple_db: 0.07893171658396625
+  phase_residual_peak_to_peak_deg: 0.4260227090825748
+  interpretation: 端到端直通校准；不等价于VXG单机功率误差。

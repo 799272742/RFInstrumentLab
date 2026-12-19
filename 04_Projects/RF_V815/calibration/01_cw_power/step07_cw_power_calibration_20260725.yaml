@@ -1,0 +1,25 @@
+calibration_id: step07_cw_power_20260725
+status: verified_hardware
+carrier_frequency_hz: 13560000.0
+topology: VXG→C_TX1黑色2.4 mm线→C_TX2粉色线→S0；S0-A→UTS3036A，S0-B→UPO2104HD CH3；功放断开
+points:
+- vxg_dbm: -30.0
+  uts_dbm: -33.722
+  upo_dbm: -33.065
+  corrected_error_db: 0.131
+- vxg_dbm: -25.0
+  uts_dbm: -28.746
+  upo_dbm: -28.207
+  corrected_error_db: 0.014
+- vxg_dbm: -20.0
+  uts_dbm: -23.762
+  upo_dbm: -23.241
+  corrected_error_db: -0.003
+recommended_upo_additive_correction_db: -0.047
+corrected_error_peak_to_peak_db: 0.134
+analyzer_linearity_slope: 0.996
+scope_linearity_slope: 0.9824
+safety:
+  power_amplifier_disconnected: true
+  vxg_rf_off_confirmed: true
+  vxg_error_queue: +0,"No error"

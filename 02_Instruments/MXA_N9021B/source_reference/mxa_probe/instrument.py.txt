@@ -1,0 +1,141 @@
+from pathlib import Path
+
+from .config import load_config
+from .select_resource import load_selected
+from .visa_io import (
+    open_resource,
+    close_opened,
+    safe_query,
+    safe_write,
+    drain_errors,
+    backend_label,
+)
+
+
+def _candidate_key(resource, backend):
+    return (str(resource), backend_label(backend))
+
+
+def _append_unique(candidates, resource, backend, note):
+    key = _candidate_key(resource, backend)
+    if all(_candidate_key(x["resource"], x["backend"]) != key for x in candidates):
+        candidates.append({"resource": resource, "backend": backend, "note": note})
+
+
+class MXASession:
+    def __init__(self, long_timeout=False):
+        self.cfg = load_config()
+        requested = load_selected()
+        self.requested_selection = dict(requested)
+        c = self.cfg["connection"]
+        timeout_key = "long_timeout_ms" if long_timeout else "timeout_ms"
+        timeout_ms = int(c[timeout_key])
+
+        instr_resource = requested["resource"]
+        selected_backend = requested.get("backend")
+        socket_resource = c["scpi_socket_resource"]
+        explicit_dll = str(c.get("explicit_windows_visa_library", "")).strip()
+
+        candidates = []
+        if selected_backend is not None:
+            _append_unique(candidates, instr_resource, selected_backend, "selected runtime backend/resource")
+        if explicit_dll:
+            _append_unique(candidates, instr_resource, explicit_dll, "explicit Windows VISA DLL + VXI-11 INSTR")
+        _append_unique(candidates, instr_resource, None, "system default VISA + VXI-11 INSTR")
+        _append_unique(candidates, instr_resource, "@py", "pyvisa-py + VXI-11 INSTR")
+        _append_unique(candidates, socket_resource, "@py", "pyvisa-py + official SCPI socket 5025")
+        _append_unique(candidates, socket_resource, "raw_socket", "pure Python + official SCPI socket 5025")
+
+        self.connection_attempts = []
+        self.opened = None
+
+        for cand in candidates:
+            attempt = {
+                "resource": cand["resource"],
+                "backend": backend_label(cand["backend"]),
+                "note": cand["note"],
+                "open_ok": False,
+                "idn_ok": False,
+                "idn": None,
+                "error": None,
+            }
+            opened = None
+            try:
+                opened = open_resource(
+                    cand["resource"],
+                    backend=cand["backend"],
+                    timeout_ms=timeout_ms,
+                )
+                attempt["open_ok"] = True
+                q = safe_query(opened.inst, "*IDN?", timeout_ms=min(timeout_ms, 5000))
+                attempt["idn"] = q
+                if not q["ok"]:
+                    raise RuntimeError(f"*IDN? failed: {q['error']}")
+
+                text = (q["response"] or "").upper()
+                model_ok = c["target_model_contains"].upper() in text
+                vendor_ok = c["target_vendor_contains"].upper() in text or "AGILENT" in text
+                serial = self.cfg.get("instrument_expected", {}).get("serial", "")
+                serial_ok = (not serial) or (str(serial).upper() in text)
+                attempt["idn_ok"] = bool(model_ok and vendor_ok and serial_ok)
+                if not attempt["idn_ok"]:
+                    raise RuntimeError(f"Unexpected instrument: {q['response']}")
+
+                self.connection_attempts.append(attempt)
+                self.opened = opened
+                self.inst = opened.inst
+                self.selection = {
+                    "resource": cand["resource"],
+                    "backend": backend_label(cand["backend"]),
+                    "source": requested.get("source", "unknown"),
+                    "candidate_note": cand["note"],
+                    "idn": q["response"],
+                }
+                break
+            except Exception as exc:
+                attempt["error"] = repr(exc)
+                self.connection_attempts.append(attempt)
+                if opened is not None:
+                    close_opened(opened)
+
+        if self.opened is None:
+            raise RuntimeError(
+                "N9021B connection failed for every VXI-11/SCPI-Socket transport. "
+                f"Attempts={self.connection_attempts}"
+            )
+
+    @property
+    def sel(self):
+        return self.selection
+
+    def query(self, cmd, timeout_ms=None):
+        return safe_query(self.inst, cmd, timeout_ms=timeout_ms)
+
+    def q(self, cmd, timeout_ms=None):
+        return self.query(cmd, timeout_ms=timeout_ms)
+
+    def write(self, cmd, timeout_ms=None):
+        return safe_write(self.inst, cmd, timeout_ms=timeout_ms)
+
+    def w(self, cmd, timeout_ms=None):
+        return self.write(cmd, timeout_ms=timeout_ms)
+
+    def errors(self):
+        return drain_errors(self.inst)
+
+    def errs(self):
+        return self.errors()
+
+    def verified_write(self, cmd):
+        return {"write": self.write(cmd), "errors": self.errors()}
+
+    def vw(self, cmd):
+        return self.verified_write(cmd)
+
+    def close(self):
+        close_opened(self.opened)
+
+
+class MXA(MXASession):
+    def __init__(self, long=False):
+        super().__init__(long_timeout=long)

@@ -1,0 +1,23 @@
+# Python缓存和测试缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 虚拟环境与编辑器临时文件
+.venv/
+venv/
+.env
+*.code-workspace
+
+# 运行结果不提交，只保留目录结构
+results/**
+!results/**/
+!results/**/.gitkeep
+!results/README.md
+
+# 大型数据文件
+*.bin
+*.npz
+*.npy

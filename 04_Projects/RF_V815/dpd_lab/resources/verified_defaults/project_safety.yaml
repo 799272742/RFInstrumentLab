@@ -1,0 +1,31 @@
+low_power:
+  keysight_n5171b_hard_limit_dbm: -10.0
+  keysight_m9484c_vxg_hard_limit_dbm: -10.0
+  require_50_ohm_termination: true
+
+  # 只有真正接好50 Ω低功率终端、功率计或安全测量链路后，
+  # 才能由用户人工改为true。
+  termination_confirmed: false
+
+  require_rf_off_at_start: true
+  require_rf_off_at_exit: true
+  require_error_queue_clear: true
+
+high_power:
+  allow_high_power_operation: false
+  minimum_instrument_margin_db: 6.0
+  require_user_confirmation: true
+  require_power_budget: true
+  require_water_cooling: true
+  require_50_ohm_2kw_load: true
+  require_coupler_direction_check: true
+  require_measured_coupling_loss: true
+  require_measured_external_attenuation: true
+  require_instrument_input_limit_check: true
+  require_emergency_shutdown_procedure: true
+
+prohibited:
+  connect_p9372b_to_pa_output: true
+  use_n5171b_for_custom_iq_replay: true
+  treat_forward_reverse_ports_as_split_outputs: true
+  record_five_seconds_full_rate_rf: true

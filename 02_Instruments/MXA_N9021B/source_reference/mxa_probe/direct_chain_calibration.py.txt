@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+from pathlib import Path
+import csv
+import numpy as np
+from scipy import signal
+
+
+def robust_power_calibration(rows: list[dict]) -> dict:
+    if len(rows) < 3:
+        raise ValueError("need at least 3 power points")
+    x = np.asarray([r["vxg_set_dbm"] for r in rows], dtype=float)
+    y = np.asarray([r["mxa_peak_dbm"] for r in rows], dtype=float)
+    d = y - x
+    coef = np.polyfit(x, y, deg=1)
+    fit = np.polyval(coef, x)
+    resid = y - fit
+    return {
+        "point_count": int(x.size),
+        "offset_definition": "MXA_measured_dbm - VXG_set_dbm",
+        "median_offset_db": float(np.median(d)),
+        "mean_offset_db": float(np.mean(d)),
+        "offset_std_db": float(np.std(d)),
+        "minimum_offset_db": float(np.min(d)),
+        "maximum_offset_db": float(np.max(d)),
+        "linear_fit_slope": float(coef[0]),
+        "linear_fit_intercept_db": float(coef[1]),
+        "max_abs_fit_residual_db": float(np.max(np.abs(resid))),
+    }
+
+
+def estimate_complex_response(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    sample_rate_sps: float,
+    nperseg: int,
+    noverlap: int,
+    occupied_half_bandwidth_hz: float,
+    input_psd_mask_below_peak_db: float,
+) -> dict:
+    x = np.asarray(x, dtype=np.complex128).ravel()
+    y = np.asarray(y, dtype=np.complex128).ravel()
+    if x.size != y.size or x.size < nperseg:
+        raise ValueError("invalid aligned x/y for spectral response")
+
+    f, pxx = signal.welch(
+        x,
+        fs=float(sample_rate_sps),
+        window="hann",
+        nperseg=int(nperseg),
+        noverlap=int(noverlap),
+        return_onesided=False,
+        detrend=False,
+        scaling="density",
+    )
+    f2, pxy = signal.csd(
+        x,
+        y,
+        fs=float(sample_rate_sps),
+        window="hann",
+        nperseg=int(nperseg),
+        noverlap=int(noverlap),
+        return_onesided=False,
+        detrend=False,
+        scaling="density",
+    )
+    if not np.allclose(f, f2):
+        raise RuntimeError("welch/csd frequency axes differ")
+
+    f = np.fft.fftshift(f)
+    pxx = np.fft.fftshift(pxx)
+    pxy = np.fft.fftshift(pxy)
+    h = pxy / np.maximum(pxx, np.finfo(float).tiny)
+
+    pxx_db = 10.0 * np.log10(np.maximum(pxx, np.finfo(float).tiny))
+    peak_db = float(np.max(pxx_db))
+    mask = (
+        (np.abs(f) <= float(occupied_half_bandwidth_hz))
+        & (pxx_db >= peak_db + float(input_psd_mask_below_peak_db))
+        & np.isfinite(h.real)
+        & np.isfinite(h.imag)
+    )
+    if int(mask.sum()) < 20:
+        raise RuntimeError("too few valid in-band spectral bins")
+
+    fv = f[mask]
+    hv = h[mask]
+    mag_db = 20.0 * np.log10(np.maximum(np.abs(hv), np.finfo(float).tiny))
+    phase = np.unwrap(np.angle(hv))
+
+    # Normalize magnitude to median in-band gain. Remove best linear phase for ripple QA,
+    # but preserve raw H as the actual complex calibration object.
+    mag_ref = float(np.median(mag_db))
+    mag_rel = mag_db - mag_ref
+    phase_coef = np.polyfit(fv, phase, 1)
+    phase_fit = np.polyval(phase_coef, fv)
+    phase_resid_deg = (phase - phase_fit) * 180.0 / np.pi
+
+    return {
+        "frequency_hz": fv,
+        "h_complex_raw": hv,
+        "magnitude_db_raw": mag_db,
+        "magnitude_db_relative": mag_rel,
+        "phase_deg_unwrapped": phase * 180.0 / np.pi,
+        "phase_residual_deg_after_linear_fit": phase_resid_deg,
+        "qa": {
+            "valid_bins": int(fv.size),
+            "median_gain_db": mag_ref,
+            "peak_to_peak_magnitude_ripple_db": float(np.ptp(mag_rel)),
+            "rms_magnitude_ripple_db": float(np.sqrt(np.mean(mag_rel ** 2))),
+            "linear_phase_slope_rad_per_hz": float(phase_coef[0]),
+            "equivalent_residual_delay_s": float(-phase_coef[0] / (2.0 * np.pi)),
+            "peak_to_peak_phase_residual_deg": float(np.ptp(phase_resid_deg)),
+            "rms_phase_residual_deg": float(np.sqrt(np.mean(phase_resid_deg ** 2))),
+        },
+    }
+
+
+def save_complex_response(path_npz: Path, path_csv: Path, response: dict) -> None:
+    np.savez_compressed(
+        Path(path_npz),
+        frequency_hz=response["frequency_hz"],
+        h_complex_raw=response["h_complex_raw"],
+        magnitude_db_raw=response["magnitude_db_raw"],
+        magnitude_db_relative=response["magnitude_db_relative"],
+        phase_deg_unwrapped=response["phase_deg_unwrapped"],
+        phase_residual_deg_after_linear_fit=response["phase_residual_deg_after_linear_fit"],
+    )
+    with Path(path_csv).open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "baseband_frequency_hz",
+            "h_real", "h_imag",
+            "magnitude_db_raw",
+            "magnitude_db_relative",
+            "phase_deg_unwrapped",
+            "phase_residual_deg_after_linear_fit",
+        ])
+        for i in range(response["frequency_hz"].size):
+            h = response["h_complex_raw"][i]
+            w.writerow([
+                f'{response["frequency_hz"][i]:.12e}',
+                f"{h.real:.12e}", f"{h.imag:.12e}",
+                f'{response["magnitude_db_raw"][i]:.12e}',
+                f'{response["magnitude_db_relative"][i]:.12e}',
+                f'{response["phase_deg_unwrapped"][i]:.12e}',
+                f'{response["phase_residual_deg_after_linear_fit"][i]:.12e}',
+            ])

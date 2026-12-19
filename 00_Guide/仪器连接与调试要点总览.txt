@@ -1,0 +1,12 @@
+DPD实验主链路（V8.1.5）
+
+1. VXG RF OUT 1先接C_TX1黑色2.4 mm同轴线，再接C_TX2粉色细线，之后接S0功分器。
+2. S0-A通过CA接UTS3036A；S0-B通过CB接UPO2104HD CH3，CH3为50 Ω。
+3. Step01～Step09期间功率放大器必须完全断开。
+4. UTS3036A：TCPIP::192.168.50.110::INSTR；重启后检查子网掩码255.255.255.0。
+5. VXG：TCPIP0::169.254.95.154::inst0::INSTR。
+6. UPO2104HD：USB0::0x5656::0x0832::APH2325150005::0::INSTR。
+7. UTS复数I/Q路径：INSTrument:SELect IQ→CONFigure:SPECtrum→FETCh:SPECtrum1?→FETCh:SPECtrum0?。禁止使用WAVeform0。
+8. 每一步开始与结束均应确认VXG RF关闭；紧急工具：python tools\emergency_rf_off.py。
+9. 当前交接版默认 dry_run，旧版曾使用真机配置。先查总目录 README 和设备配置。
+10. N5171B和DSO-X 3104T仅保存在others备用，不参与主流程。

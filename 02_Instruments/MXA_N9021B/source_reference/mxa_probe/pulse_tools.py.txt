@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+import numpy as np
+
+
+def generate_rectangular_pulse_iq(
+    *,
+    sample_rate_sps: float,
+    repetition_frequency_hz: float,
+    duty_cycle: float,
+    complex_on_amplitude: float,
+    complex_on_phase_deg: float = 0.0,
+) -> np.ndarray:
+    fs = float(sample_rate_sps)
+    prf = float(repetition_frequency_hz)
+    duty = float(duty_cycle)
+    amp = float(complex_on_amplitude)
+    if fs <= 0 or prf <= 0 or not (0.0 < duty < 1.0) or not (0.0 < amp <= 1.0):
+        raise ValueError("invalid pulse parameters")
+
+    exact_period = fs / prf
+    period_samples = int(round(exact_period))
+    if abs(period_samples - exact_period) > 1e-9:
+        raise ValueError("sample_rate / PRF must be an integer for the deterministic pulse waveform")
+    on_samples = int(round(period_samples * duty))
+    if on_samples <= 0 or on_samples >= period_samples:
+        raise ValueError("invalid pulse on_samples")
+
+    phase = np.deg2rad(float(complex_on_phase_deg))
+    on_value = amp * np.exp(1j * phase)
+    z = np.zeros(period_samples, dtype=np.complex128)
+    z[:on_samples] = on_value
+    return z
+
+
+def _true_runs(mask: np.ndarray):
+    x = np.asarray(mask, dtype=bool).ravel()
+    if x.size == 0:
+        return []
+    d = np.diff(x.astype(np.int8), prepend=0, append=0)
+    starts = np.flatnonzero(d == 1)
+    stops = np.flatnonzero(d == -1)
+    return [(int(a), int(b)) for a, b in zip(starts, stops)]  # [a,b)
+
+
+def analyze_pulse_capture(
+    iq: np.ndarray,
+    *,
+    sample_rate_sps: float,
+    expected_repetition_frequency_hz: float,
+    expected_duty_cycle: float,
+    threshold_fraction_between_off_on: float = 0.5,
+    central_on_fraction_for_phase: float = 0.5,
+) -> tuple[dict, list[dict]]:
+    z = np.asarray(iq, dtype=np.complex128).ravel()
+    fs = float(sample_rate_sps)
+    expected_period_samples = fs / float(expected_repetition_frequency_hz)
+    if z.size < 100 or fs <= 0:
+        raise ValueError("capture too short")
+
+    mag = np.abs(z)
+    off_level = float(np.percentile(mag, 20.0))
+    on_level = float(np.percentile(mag, 90.0))
+    frac = float(threshold_fraction_between_off_on)
+    threshold = off_level + frac * (on_level - off_level)
+    high = mag > threshold
+
+    all_runs = _true_runs(high)
+    min_width = int(round(expected_period_samples * max(0.05, expected_duty_cycle * 0.50)))
+    max_width = int(round(expected_period_samples * min(0.90, expected_duty_cycle * 1.50)))
+
+    complete_runs = []
+    for a, b in all_runs:
+        width = b - a
+        touches_boundary = a == 0 or b == z.size
+        if not touches_boundary and min_width <= width <= max_width:
+            complete_runs.append((a, b))
+
+    pulse_rows = []
+    on_means = []
+    phases = []
+    centers_s = []
+    central_fraction = float(central_on_fraction_for_phase)
+
+    for k, (a, b) in enumerate(complete_runs):
+        width = b - a
+        trim = int(round(width * (1.0 - central_fraction) / 2.0))
+        ca = min(b - 1, a + trim)
+        cb = max(ca + 1, b - trim)
+        central = z[ca:cb]
+        mean_complex = np.mean(central)
+        mean_mag = float(np.mean(np.abs(central)))
+        phase = float(np.angle(mean_complex))
+        center_sample = 0.5 * (a + b - 1)
+        center_s = center_sample / fs
+        on_means.append(mean_mag)
+        phases.append(phase)
+        centers_s.append(center_s)
+        pulse_rows.append({
+            "pulse_index": k,
+            "start_sample": a,
+            "stop_sample_exclusive": b,
+            "center_time_s": center_s,
+            "width_samples": width,
+            "width_us": width / fs * 1e6,
+            "mean_magnitude_central": mean_mag,
+            "mean_phase_rad_central": phase,
+        })
+
+    starts = np.asarray([a for a, _ in complete_runs], dtype=np.float64)
+    widths = np.asarray([b - a for a, b in complete_runs], dtype=np.float64)
+    periods_s = np.diff(starts) / fs if starts.size >= 2 else np.asarray([], dtype=np.float64)
+    duty_values = widths / expected_period_samples if widths.size else np.asarray([], dtype=np.float64)
+    on_means_arr = np.asarray(on_means, dtype=np.float64)
+
+    # Off magnitude uses all low-state samples, excluding no special guard because this is a receiver-capability test.
+    off_mag_samples = mag[~high]
+    off_mag_median = float(np.median(off_mag_samples)) if off_mag_samples.size else float("nan")
+    on_mag_median = float(np.median(on_means_arr)) if on_means_arr.size else float("nan")
+    contrast_db = (
+        float(20.0 * np.log10(on_mag_median / max(off_mag_median, 1e-20)))
+        if np.isfinite(on_mag_median) and np.isfinite(off_mag_median) and on_mag_median > 0
+        else float("nan")
+    )
+    on_cv = (
+        float(np.std(on_means_arr, ddof=1) / np.mean(on_means_arr) * 100.0)
+        if on_means_arr.size >= 2 and np.mean(on_means_arr) > 0
+        else float("nan")
+    )
+
+    phase_slope_hz = float("nan")
+    phase_residual_std_deg = float("nan")
+    if len(phases) >= 3:
+        ph = np.unwrap(np.asarray(phases))
+        tt = np.asarray(centers_s)
+        coeff = np.polyfit(tt, ph, 1)
+        phase_slope_hz = float(coeff[0] / (2.0 * np.pi))
+        residual = ph - np.polyval(coeff, tt)
+        phase_residual_std_deg = float(np.std(residual, ddof=1) * 180.0 / np.pi)
+
+    metrics = {
+        "capture_complex_points": int(z.size),
+        "sample_rate_sps": fs,
+        "expected_period_samples": float(expected_period_samples),
+        "detected_all_high_runs": int(len(all_runs)),
+        "complete_pulses": int(len(complete_runs)),
+        "off_level_percentile20": off_level,
+        "on_level_percentile90": on_level,
+        "threshold_magnitude": float(threshold),
+        "median_period_us": float(np.median(periods_s) * 1e6) if periods_s.size else float("nan"),
+        "mean_period_us": float(np.mean(periods_s) * 1e6) if periods_s.size else float("nan"),
+        "period_std_us": float(np.std(periods_s, ddof=1) * 1e6) if periods_s.size >= 2 else float("nan"),
+        "median_duty_cycle": float(np.median(duty_values)) if duty_values.size else float("nan"),
+        "duty_cycle_std": float(np.std(duty_values, ddof=1)) if duty_values.size >= 2 else float("nan"),
+        "median_on_magnitude": on_mag_median,
+        "median_off_magnitude": off_mag_median,
+        "on_off_contrast_db": contrast_db,
+        "on_magnitude_cv_percent": on_cv,
+        "pulse_phase_linear_slope_hz": phase_slope_hz,
+        "pulse_phase_residual_std_deg": phase_residual_std_deg,
+    }
+    return metrics, pulse_rows
+
+
+def save_pulse_rows_csv(path: Path, rows: list[dict]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        path.write_text(
+            "pulse_index,start_sample,stop_sample_exclusive,center_time_s,width_samples,width_us,mean_magnitude_central,mean_phase_rad_central\n",
+            encoding="utf-8",
+        )
+        return
+    fields = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)

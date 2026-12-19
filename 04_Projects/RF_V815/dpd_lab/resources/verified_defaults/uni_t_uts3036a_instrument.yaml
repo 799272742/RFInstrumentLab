@@ -1,0 +1,20 @@
+uni_t_uts3036a_instrument:
+  enabled: true
+  manufacturer: UNI-T
+  equipment_type_cn: 频谱分析仪
+  model: UTS3036A
+  expected_idn_contains: UTS3036A
+  serial_number: ASAC125460003
+  firmware_version: V1.04.0079
+  connection_type: LAN_VXI11
+  static_ipv4_address: 192.168.50.110
+  subnet_mask: 255.255.255.0
+  default_gateway: 0.0.0.0
+  vxi11_port: 111
+  scpi_socket_port: 5025
+  resource: TCPIP::192.168.50.110::INSTR
+  visa_backend: '@py'
+  timeout_ms: 30000
+  connection_verified: true
+  last_verified_idn: UNI-TREND,UTS3036A,ASAC125460003,V1.04.0079
+  notes: 通过实验交换机LAN连接；VXI-11端口111和SCPI Socket端口5025已验证。2026-07-23发现仪器重启后子网掩码可能变为0.0.0.0，每次实验前需人工检查为255.255.255.0，程序不自动修改网络设置。2026-07-24已验证IQ分析复频谱FETCh:SPECtrum0?可下载有效交织复数I/Q；WAVeform0路径不再使用。

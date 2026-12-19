@@ -1,0 +1,22 @@
+# Keysight M9484C VXG通道1安全连续波配置。
+keysight_m9484c_vxg_safe_cw:
+  rf_channel: 1
+  center_frequency_hz: 13.56e6
+  system_impedance_ohm: 50.0
+  safe_start_power_dbm: -30.0
+
+  # VXG安全CW验证默认只设置并回读参数，不打开RF输出。
+  enable_rf_output: false
+  rf_on_dwell_s: 2.0
+
+  # 连续波验证必须关闭所有调制路径。
+  disable_output_modulation: true
+  disable_iq_modulation: true
+  disable_pulse_modulation: true
+
+  frequency_mode: "CW"
+  power_mode: "FIX"
+  frequency_tolerance_hz: 1.0
+  power_tolerance_db: 0.02
+  error_query: ":SYSTem:ERRor?"
+  notes: "VXG安全CW验证只验证Keysight M9484C VXG的LAN连接和安全CW控制；不执行任意I/Q上传。"

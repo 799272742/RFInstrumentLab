@@ -1,0 +1,24 @@
+# Keysight official references
+
+1. N9021B support page  
+https://www.keysight.com/us/en/support/N9021B/n9021b-mxa-signal-analyzer-multi-touch-10-hz-50-ghz.html
+
+2. N9021B Configuration Guide  
+https://www.keysight.com/us/en/assets/3119-1124/configuration-guides/N9021B-MXA-Signal-Analyzer.pdf
+
+3. X-Series Signal Analyzer IQ Analyzer Mode User's and Programmer's Reference  
+https://www.keysight.com/zz/en/assets/9018-02190/user-manuals/9018-02190.pdf
+
+4. N9021B/VXG measurement guide  
+https://helpfiles.keysight.com/csg/m9384/Content/m9484-90002.pdf
+
+## SCPI flow used by this project
+The IQ Analyzer documentation defines the safe trace-data flow:
+- configure Waveform measurement;
+- `INIT:CONT OFF`;
+- perform one acquisition;
+- query waveform data;
+- raw waveform I/Q query is `TRACe:WAVeform:RAWiq?`;
+- sample rate/period are queried in IQ Analyzer context.
+
+V0.1.3 implements this sequence and still verifies every command using `SYST:ERR?`.

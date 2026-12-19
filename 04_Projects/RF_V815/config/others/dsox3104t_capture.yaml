@@ -1,0 +1,16 @@
+step:
+  id: dsox3104t
+  name: dsox3104t_capture
+  active_task: long_capture
+run:
+  mode: dry_run
+common:
+  channel: 3
+  carrier_frequency_hz: 13560000.0
+tasks:
+  short_capture:
+    profile: short_validation
+  long_capture:
+    profile: long_1ms
+  maximum_depth:
+    profile: maximum_depth

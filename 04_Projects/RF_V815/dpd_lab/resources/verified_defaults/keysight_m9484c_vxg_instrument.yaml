@@ -1,0 +1,35 @@
+# Keysight M9484C VXG矢量信号发生器连接与面板信息配置。
+keysight_m9484c_vxg_instrument:
+  enabled: true
+  manufacturer: "Keysight"
+  equipment_type_cn: "矢量信号发生器"
+  model: "M9484C"
+  description: "VXG Microwave Signal Generator"
+  expected_idn_contains: "M9484C"
+  serial_number: "MY65210003"
+  firmware_version: "A.16.30.01"
+  computer_name: "K-M9484C-10003"
+  installed_options: ["001", "500", "544", "B2X", "M05", "ST5"]
+
+  # 该VXG为借用设备，不修改其网络设置。
+  # 笔记本有线网卡额外配置169.254.95.10/16后，
+  # 已经能够从同一交换机Ping通169.254.95.154。
+  borrowed_instrument: true
+  modify_instrument_network_settings: false
+  network_address_mode: "AUTO_LINK_LOCAL"
+  current_ipv4_address: "169.254.95.154"
+  subnet_mask: "255.255.0.0"
+  default_gateway: "0.0.0.0"
+  controller_secondary_ipv4_address: "169.254.95.10"
+  controller_secondary_prefix_length: 16
+  connection_type: "LAN_VXI11"
+  resource: "TCPIP0::169.254.95.154::inst0::INSTR"
+  visa_backend: "@py"
+  timeout_ms: 30000
+
+  # Option 001对应当前单RF通道配置。脚本仍会用:SOURce:RF:COUNt?真机查询。
+  expected_rf_channel_count: 1
+  network_ping_verified: true
+  connection_verified: true
+  last_verified_idn: "Keysight Technologies,M9484C,MY65210003,A.16.30.01"
+  notes: "三台LAN仪器均已Ping通；VXG安全CW验证的VXI-11、身份、选件、单RF通道和安全CW配置已经真机通过。VXG重启后自动IP可能变化。"

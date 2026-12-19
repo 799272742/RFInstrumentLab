@@ -1,0 +1,56 @@
+# Keysight DSO-X 3104T 示波器CH3射频波形采集配置。
+keysight_dsox3104t_rf_waveform:
+  # 入口脚本会显式选择Profile；此字段仅供手工调用模块时使用。
+  active_profile: "long_1ms"
+  channel: 3
+  carrier_frequency_hz: 13.56e6
+  expected_idn_contains: "DSO-X 3104T"
+  maximum_harmonic: 5
+  sample_rate_warning_sps: 500.0e6
+
+  disable_other_analog_channels: true
+  restore_instrument_settings: true
+  resume_run_after_capture: true
+  transfer_timeout_ms: 120000
+  visa_chunk_size_bytes: 20971520
+
+  save_npz: true
+  save_raw_binary: true
+  save_preview_csv: true
+  save_png: true
+  preview_points: 20000
+  fft_points: 1048576
+  zoom_cycles: 10
+
+  profiles:
+    short_validation:
+      # 保留面板当前时基，仅验证单通道SCPI和波形下载链路。
+      change_timebase: false
+      timebase_scale_s_per_div: null
+      requested_points: 10000
+      save_full_csv: true
+      save_npz: false
+
+    long_1ms:
+      # 100 us/div × 10格，目标总时间窗约1 ms。
+      change_timebase: true
+      timebase_scale_s_per_div: 1.0e-4
+      requested_points: 1000000
+      save_full_csv: true
+      save_npz: true
+
+    maximum_depth:
+      change_timebase: true
+      timebase_scale_s_per_div: 1.0e-4
+      requested_points: "MAX"
+      save_full_csv: false
+      save_npz: true
+
+  metadata:
+    experiment_stage: "vsg_arrival_preparation"
+    source_waveform_type: "continuous_wave"
+    source_waveform_id: "keysight_n5171b_cw_13p56MHz"
+    feedback_role: "future_pa_forward_output"
+    coupler_coupling_db: null
+    external_attenuation_db: null
+    notes: "当前为低功率验证；功放输出不得直接接入示波器。"

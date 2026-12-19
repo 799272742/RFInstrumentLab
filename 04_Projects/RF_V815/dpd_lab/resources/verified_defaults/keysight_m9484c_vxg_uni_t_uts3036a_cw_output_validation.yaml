@@ -1,0 +1,37 @@
+keysight_m9484c_vxg_uni_t_uts3036a_cw_output_validation:
+  vxg_rf_channel: 1
+  carrier_frequency_hz: 13.56e6
+  power_points_dbm:
+  - -30.0
+  - -25.0
+  - -20.0
+  settle_time_s: 0.8
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  termination_confirmed: false
+  expected_path_loss_db: 0.0
+  maximum_abs_power_error_db: 3.0
+  fail_on_power_error: false
+  spectrum_center_frequency_hz: 13.56e6
+  spectrum_span_hz: 1.0e6
+  spectrum_rbw_hz: 10.0e3
+  spectrum_vbw_mode: AUTO
+  spectrum_reference_level_dbm: 0.0
+  spectrum_input_attenuation_mode: MANUAL
+  spectrum_input_attenuation_db: 10.0
+  spectrum_preamplifier_enabled: false
+  spectrum_sweep_points: 1001
+  spectrum_trace_name: TRACE1
+  spectrum_trace_type: WRITE
+  spectrum_marker_search_half_span_hz: 100.0e3
+  restore_uts3036a_settings: true
+  save_trace_raw_text: true
+  save_trace_csv: true
+  save_trace_png: true
+  save_summary_csv: true
+  save_summary_png: true
+  save_metadata: true
+  error_query_vxg: :SYSTem:ERRor?
+  error_query_uts3036a: DISABLED
+  maximum_error_reads: 30
+  notes: VXG与UTS联合CW验证只允许Keysight M9484C VXG低功率输出接入安全50 Ω测量链路；RF三重确认均为本工作流独立开关，不再与VXG I/Q共享。

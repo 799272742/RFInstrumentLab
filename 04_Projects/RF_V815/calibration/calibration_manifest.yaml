@@ -1,0 +1,12 @@
+schema_version: 2
+current_records:
+- id: step07_cw_power_20260725
+  path: 01_cw_power/step07_cw_power_calibration_20260725.yaml
+  status: verified
+- id: step08_iq_timebase_20260725
+  path: 02_iq_timebase/step08_iq_timebase_calibration_20260725.yaml
+  status: verified
+- id: step09_direct_chain_20260725
+  path: 03_direct_chain/step09_direct_chain_baseline_20260725.yaml
+  status: verified
+validity_note: 固定线缆、功分器端口、仪器与固件不变时有效；更换硬件、重新插拔关键链路或接入功放后应重新校准。

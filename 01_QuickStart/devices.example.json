@@ -1,0 +1,9 @@
+{
+  "exg": {"checked":false,"model":"N5171B","serial":"MY61253188","resource":"TCPIP0::192.168.50.100::inst0::INSTR"},
+  "vxg": {"checked":false,"model":"M9484C","serial":"MY65210003","resource":"TCPIP0::169.254.95.154::inst0::INSTR"},
+  "uts": {"checked":false,"model":"UTS3036A","serial":"ASAC125460003","resource":"TCPIP0::192.168.50.110::inst0::INSTR"},
+  "upo": {"checked":false,"model":"UPO2104HD","serial":"APH2325150005","resource":"USB0::0x5656::0x0832::APH2325150005::0::INSTR"},
+  "dsox": {"checked":false,"model":"DSO-X 3104T","serial":"MY62164408","resource":"USB0::0x2A8D::0x1760::MY62164408::0::INSTR"},
+  "mxa": {"checked":false,"model":"N9021B","serial":"MY64162020","resource":"TCPIP0::169.254.227.190::inst0::INSTR"},
+  "matcher": {"checked":false,"resource":"COM9"}
+}

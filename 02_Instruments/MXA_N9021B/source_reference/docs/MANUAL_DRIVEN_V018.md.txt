@@ -1,0 +1,75 @@
+# V0.1.8 手册驱动SCPI冻结记录
+
+## 主依据
+
+Keysight N9060-90042, X-Series Signal Analyzers IQ Analyzer Mode User's & Programmer's Reference, Edition 14, December 2025。封面型号范围明确包含N9021B。
+
+关键页：
+- p330-p331：IQ Waveform Remote Command Results。
+- p391-p393：Digital IF BW。
+- p432-p433：Meas Time / Sample Rate。
+- p439-p446：IF Path。
+- p461：Spectrum Normal/Invert。
+- p464：Sample Period/Aperture。
+- p472-p474：Recording。
+- p504-p508：Fast (Deep) Capture。
+- p693-p694：List SCPI Commands / `:SYSTem:HELP:HEADers?`。
+
+## 已冻结命令
+
+### IQ数据
+`FETCh:WAVeform0?` = raw I/Q volts，I/Q交错。
+
+### 元数据
+`FETCh:WAVeform1?` = Sample Time, Mean Power, Mean Power Averaged, Number of Samples, Peak-to-Mean Ratio, Max, Min。
+
+### 采样率与周期
+`[:SENSe]:WAVeform:SRATe <freq>`
+`[:SENSe]:WAVeform:SRATe?`
+`[:SENSe]:WAVeform:APERture?`
+
+B2X 255 MHz IF path对应手册最大Sample Rate 300 MHz。
+
+### Digital IF BW
+`[:SENSe]:WAVeform:DIF:BANDwidth <freq>`
+B2X下RF输入手册最大Digital IF BW 255 MHz。
+
+### Spectrum sense
+`[:SENSe]:WAVeform:SPECtrum NORMal|INVert`
+INVert使I/Q共轭。只影响Waveform4返回的共轭语义；Waveform0仍是raw I/Q。
+
+### IF Path
+IQ Analyzer BASIC Mode中`<meas>`节点省略：
+`[:SENSe]:IFPath ...`
+`[:SENSe]:IFPath?`
+`[:SENSe]:IFPath:AUTO?`
+B2X路径枚举为B255M。
+
+### Recording
+`[:SENSe]:WAVeform:RECord:TIME`
+`[:SENSe]:WAVeform:RECord:POINts`
+`[:SENSe]:WAVeform:RECord`
+当前只查询，不启动。
+
+### Fast Capture
+`[:SENSe]:FCAPture:LENGth`
+`[:SENSe]:FCAPture:WLENgth AUTO|BIT32|BIT64`
+`:INITiate:FCAPture`
+`[:SENSe]:FCAPture:BLOCk`
+`[:SENSe]:FCAPture:POINter`
+`:FETCh:FCAPture?`
+`[:SENSe]:FCAPture:COMPlete`
+
+DP4+B2X理论最大长度：
+- BIT64：536,870,912 samples
+- BIT32：1,073,741,824 samples
+
+V0.1.8不启动Fast Capture，只确认A.40.09命令存在性与只读参数。
+
+## A.40.09兼容性原则
+
+2025手册定义正确命令，但不能默认A.40.09实现了2025版所有新功能。因此先查询：
+
+`:SYSTem:HELP:HEADers?`
+
+把真机当前Mode下有效SCPI列表保存后，后续代码只使用“官方手册定义 + A.40.09真机确认”的交集。借用仪器不升级固件。

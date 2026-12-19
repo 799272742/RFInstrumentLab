@@ -1,0 +1,37 @@
+uni_t_upo2104hd_instrument:
+  manufacturer: UNI-TREND TECHNOLOGY
+  equipment_type_cn: 高分辨率数字示波器
+  model: UPO2104HD
+  serial_number: APH2325150005
+  firmware_version: V1.00.0046
+  hardware_version: V1.04.0000
+  software_version: V1.00.0046
+  protocol_version: '202407'
+  resource: USB0::0x5656::0x0832::APH2325150005::0::INSTR
+  visa_backend: C:/Windows/System32/visa64.dll
+  timeout_ms: 15000
+  transfer_timeout_ms: 180000
+  visa_chunk_size_bytes: 4194304
+  connection_type: USB Device
+  usb_vendor_id_hex: '0x5656'
+  usb_product_id_hex: '0x0832'
+  usb_interface_index: 0
+  system_visa_required: true
+  pyvisa_py_backend_allowed: false
+  analog_channels: 4
+  analog_bandwidth_hz: 100.0e6
+  vertical_resolution_bits: 12
+  maximum_sample_rate_sps: 2.5e9
+  maximum_memory_depth_points: 100000000
+  expected_idn_contains:
+  - UNI-TREND TECHNOLOGY
+  - UPO2104HD
+  - APH2325150005
+  verified_queries:
+    idn: UNI-TREND TECHNOLOGY,UPO2104HD,APH2325150005,V1.00.0046
+    system_version: HW:V1.04.0000;SW:V1.00.0046;PD:202515;ICV:202407
+    error_queue: 0,"No error"
+  notes:
+  - 2026-07-23通过USB Device和Keysight系统VISA完成资源枚举、*IDN?、:SYSTem:VERSion?、错误队列、短记录、波形数据、屏幕PNG和状态恢复真机验证。
+  - 500 kpts RAW分块下载已经真机通过；5 Mpts当前不是DPD主线优先项，未在既有真机记录中宣称真机通过。
+  - UPO2104HD正式路径不使用LAN VXI-11或pyvisa-py；CH3用于低功率RF辅助时域观测。

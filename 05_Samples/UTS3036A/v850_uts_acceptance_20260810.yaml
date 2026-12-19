@@ -1,0 +1,50 @@
+record_type: verified_receiver_capability
+receiver: UTS3036A
+source_project: VXG_UTS_DPD_Acceptance_V1_0_15
+verification_date: '2026-08-10'
+instrument:
+  resource: TCPIP::192.168.50.110::INSTR
+  visa_backend: '@py'
+  model: UTS3036A
+  serial_number: ASAC125460003
+  firmware: V1.04.0079
+verified_iq_path:
+  info_query: :FETCh:SPECtrum1?
+  iq_query: :FETCh:SPECtrum0?
+  backup_iq_query: :FETCh:SPECtrum3?
+  iq_span_hz: 2000000.0
+  iq_rbw_hz: 10000.0
+  historical_single_frame_record_duration_us: 143.964
+capabilities:
+  cw: PASS
+  continuous_complex_iq: PASS
+  long_source_stability_observation_30min: PASS
+  fixed_power_multilevel_iq_tracking: PASS
+  pulse_10khz_50pct_complete_period: PASS
+  pulse_1khz_complete_continuous_period: NOT_SUPPORTED_BY_RECORD_WINDOW
+  pulse_1khz_multi_short_frame_stitching_for_formal_training: DISABLED
+step01_long_stability:
+  duration_min: 30.04
+  valid_frames: 61
+  planned_frames: 61
+  coverage_fraction: 1.0
+  measurement_gaps: 0
+  gain_peak_to_peak_db: 0.1296
+  gain_drift_db_per_hour: -0.0431
+  vxg_rf_off_confirmed: true
+step02_multilevel_iq:
+  frames_passed: 5
+  frames_total: 5
+  maximum_relative_level_error_db_range:
+  - 0.004
+  - 0.008
+  on_off_suppression_db_range:
+  - 53.6
+  - 55.4
+  vxg_rf_off_confirmed: true
+formal_role_v850:
+  quick_cw_and_spectrum: true
+  continuous_iq_fallback: true
+  10khz_pulse_fallback: true
+  1khz_pulse_training_receiver: false
+  note: UTS长期保留为已验证备用接收机；1 kHz正式时序DPD不再采用多短帧拼接。

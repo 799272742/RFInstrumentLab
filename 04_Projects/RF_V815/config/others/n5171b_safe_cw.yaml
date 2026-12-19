@@ -1,0 +1,13 @@
+step:
+  id: n5171b
+  name: n5171b_safe_cw
+  active_task: safe_cw
+run:
+  mode: dry_run
+tasks:
+  safe_cw:
+    frequency_hz: 13560000.0
+    power_dbm: -30.0
+    enable_rf_output: false
+safety:
+  termination_confirmed: false

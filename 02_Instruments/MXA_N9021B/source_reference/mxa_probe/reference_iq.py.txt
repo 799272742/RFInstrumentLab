@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import numpy as np
+
+
+def generate_periodic_bandlimited_iq(
+    *,
+    sample_rate_sps: float,
+    sample_count: int,
+    occupied_half_bandwidth_hz: float,
+    amplitude_peak: float,
+    random_seed: int,
+) -> np.ndarray:
+    """Generate the deterministic periodic band-limited complex I/Q used by DPD_Lab."""
+    n = int(sample_count)
+    fs = float(sample_rate_sps)
+    bw = float(occupied_half_bandwidth_hz)
+    if n < 1024 or n % 8 or fs <= 0 or not (0 < bw < fs / 2):
+        raise ValueError("reference I/Q parameters invalid")
+    if not (0 < float(amplitude_peak) <= 1.0):
+        raise ValueError("amplitude_peak must be in (0,1]")
+
+    freqs = np.fft.fftfreq(n, d=1.0 / fs)
+    bin_hz = fs / n
+    active = (np.abs(freqs) <= bw) & (np.abs(freqs) >= 0.5 * bin_hz)
+    rng = np.random.default_rng(int(random_seed))
+    phases = rng.integers(0, 4, size=int(active.sum()))
+    spectrum = np.zeros(n, dtype=np.complex128)
+    spectrum[active] = np.exp(1j * (np.pi / 4.0 + phases * np.pi / 2.0))
+    x = np.fft.ifft(spectrum)
+    x = x - np.mean(x)
+    peak = float(np.max(np.abs(x)))
+    if peak <= 0:
+        raise RuntimeError("reference I/Q generation failed: zero peak")
+    return np.asarray(x * (float(amplitude_peak) / peak), dtype=np.complex128)
+
+
+def build_ascii_iq_payload(iq: np.ndarray, decimal_places: int = 9) -> bytes:
+    """Verified M9484C CSV payload: one I,Q pair per line; no unverified header fields."""
+    z = np.asarray(iq, dtype=np.complex128).ravel()
+    fmt = f"{{:.{int(decimal_places)}f}},{{:.{int(decimal_places)}f}}\n"
+    return "".join(fmt.format(v.real, v.imag) for v in z).encode("ascii")
+
+
+def waveform_metrics(iq: np.ndarray, sample_rate_sps: float) -> dict:
+    z = np.asarray(iq, dtype=np.complex128).ravel()
+    rms = float(np.sqrt(np.mean(np.abs(z) ** 2)))
+    peak = float(np.max(np.abs(z)))
+    papr_db = float(20 * np.log10(peak / rms)) if rms > 0 else float("inf")
+    return {
+        "sample_count": int(z.size),
+        "sample_rate_sps": float(sample_rate_sps),
+        "duration_s": float(z.size / float(sample_rate_sps)),
+        "peak": peak,
+        "rms": rms,
+        "papr_db": papr_db,
+        "mean_i": float(np.mean(z.real)),
+        "mean_q": float(np.mean(z.imag)),
+    }
+
+
+def save_reference_bundle(output_dir: Path, iq: np.ndarray, sample_rate_sps: float, payload: bytes) -> dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    z = np.asarray(iq, dtype=np.complex128).ravel()
+    npz_path = output_dir / "vxg_reference_iq.npz"
+    csv_path = output_dir / "vxg_reference_iq.csv"
+    payload_path = output_dir / "vxg_upload_payload.csv"
+
+    np.savez_compressed(npz_path, complex_iq=z, i=z.real, q=z.imag, sample_rate_sps=float(sample_rate_sps))
+    idx = np.arange(z.size)
+    t = idx / float(sample_rate_sps)
+    np.savetxt(
+        csv_path,
+        np.column_stack((idx, t, z.real, z.imag, np.abs(z), np.angle(z))),
+        delimiter=",",
+        header="index,time_s,i,q,magnitude,phase_rad",
+        comments="",
+        fmt=["%d", "%.12e", "%.12e", "%.12e", "%.12e", "%.12e"],
+    )
+    payload_path.write_bytes(payload)
+    return {
+        "npz": str(npz_path),
+        "csv": str(csv_path),
+        "payload": str(payload_path),
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "metrics": waveform_metrics(z, sample_rate_sps),
+    }

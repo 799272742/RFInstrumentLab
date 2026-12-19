@@ -1,0 +1,2688 @@
+# -*- coding: utf-8 -*-
+"""UTS3036A远程复数I/Q最终双路径诊断脚本V1.5。
+
+本版依据2025.11版官方编程手册，同时测试两条原始复数I/Q出口：
+1. IQ复频谱测量：FETCh/READ:SPECtrum0?与SPECtrum3?；
+2. IQ波形测量：FETCh/READ:WAVeform0?。
+
+UTS3036A始终采用“前面板人工建立正常测量状态＋脚本严格只读”方式：
+- 不向UTS发送INSTrument、CONFigure、INITiate、FORMat或任何其他写命令；
+- VXG自动回放两段明显不同的周期参考I/Q波形A、B；
+- 每条路径要求有效有限I/Q、重复稳定且能够区分A/B；
+- 复频谱路径成功后可直接停止，不再测试IQ波形路径；
+- 两条路径均失败时，最终明确建议转向UPO2104HD单通道RF采集；
+- 无论结果如何，均优先关闭并查询确认VXG RF。
+
+不使用argparse。配置文件与脚本同目录；兼容带run_前缀和不带run_前缀的YAML文件名。
+"""
+from __future__ import annotations
+
+import copy
+import csv
+import hashlib
+import json
+import os
+import math
+import re
+import subprocess
+import sys
+import time
+import traceback
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import yaml
+
+DEBUG_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = DEBUG_DIR.parent
+CONFIG_CANDIDATES = (
+    DEBUG_DIR / "uts3036a_remote_iq_debug.yaml",
+    DEBUG_DIR / "run_uts3036a_remote_iq_debug.yaml",
+)
+RESULTS_ROOT = DEBUG_DIR / "results"
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+class DebugError(RuntimeError):
+    pass
+
+
+class StrategyError(DebugError):
+    pass
+
+
+def load_config() -> dict[str, Any]:
+    existing = [path for path in CONFIG_CANDIDATES if path.exists()]
+    if not existing:
+        expected = " 或 ".join(str(path) for path in CONFIG_CANDIDATES)
+        raise FileNotFoundError(f"未找到配置文件，期望位置：{expected}")
+    # 两个候选同时存在时，优先使用无run_前缀的正式名称。
+    config_path = existing[0]
+    with config_path.open("r", encoding="utf-8") as file:
+        data = yaml.safe_load(file)
+    section = data.get("uts3036a_remote_iq_debug") if isinstance(data, dict) else None
+    if not isinstance(section, dict):
+        raise KeyError(f"YAML中缺少uts3036a_remote_iq_debug配置段：{config_path}")
+    section["_loaded_config_path"] = str(config_path)
+    return section
+
+def save_yaml(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as file:
+        yaml.safe_dump(data, file, allow_unicode=True, sort_keys=False)
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+class DebugLogger:
+    FIELDNAMES = (
+        "timestamp", "level", "strategy", "name", "operation", "command",
+        "required", "timeout_ms", "duration_s", "ok", "response_length",
+        "response_preview", "raw_file", "scpi_errors", "exception",
+    )
+
+    def __init__(self, run_dir: Path) -> None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.text_path = run_dir / "run.log"
+        self.csv_path = run_dir / "scpi_sequence.csv"
+        self._text = self.text_path.open("w", encoding="utf-8")
+        self._csv = self.csv_path.open("w", encoding="utf-8-sig", newline="")
+        self._writer = csv.DictWriter(self._csv, fieldnames=self.FIELDNAMES)
+        self._writer.writeheader()
+        self._csv.flush()
+
+    def message(self, text: str, *, level: str = "INFO") -> None:
+        line = f"[{now_text()}] [{level}] {text}"
+        print(line)
+        self._text.write(line + "\n")
+        self._text.flush()
+
+    def step(self, row: dict[str, Any]) -> None:
+        completed = {name: row.get(name, "") for name in self.FIELDNAMES}
+        self._writer.writerow(completed)
+        self._csv.flush()
+        status = "OK" if bool(completed.get("ok")) else "ERROR"
+        self.message(
+            f"{completed.get('strategy')}/{completed.get('name')} | "
+            f"{completed.get('operation')} {completed.get('command')} | "
+            f"{status} | response_length={completed.get('response_length')} | "
+            f"{completed.get('exception')}",
+            level="OK" if status == "OK" else "ERROR",
+        )
+
+    def close(self) -> None:
+        self._text.close()
+        self._csv.close()
+
+
+@contextmanager
+def temporary_timeout(instrument: Any, timeout_ms: int):
+    original = int(instrument.timeout)
+    instrument.timeout = int(timeout_ms)
+    try:
+        yield
+    finally:
+        instrument.timeout = original
+
+
+def normalize_scpi(text: str) -> str:
+    return re.sub(r"\s+", "", str(text).upper())
+
+
+def command_is_blocked(command: str, config: dict[str, Any]) -> str:
+    normalized = normalize_scpi(command)
+    uts = config["uts"]
+    for fragment in uts.get("blocked_command_fragments", []):
+        if normalize_scpi(str(fragment)) in normalized:
+            return str(fragment)
+    if not bool(uts.get("allow_read_waveform_commands", False)):
+        if "READ:WAVEFORM" in normalized:
+            return "READ:WAVeform"
+    return ""
+
+
+def is_no_error(text: str) -> bool:
+    value = str(text).strip().upper()
+    return value.startswith("0,") or value.startswith("+0,") or "NO ERROR" in value
+
+
+def drain_errors(instrument: Any, config: dict[str, Any], timeout_ms: int = 2000) -> list[str]:
+    query = str(config["uts"].get("error_query", ":SYSTem:ERRor?"))
+    maximum = int(config["uts"].get("maximum_error_reads", 20))
+    errors: list[str] = []
+    for _ in range(maximum):
+        try:
+            with temporary_timeout(instrument, timeout_ms):
+                response = str(instrument.query(query)).strip()
+        except Exception as error:
+            errors.append(f"ERROR_QUERY_FAILED:{type(error).__name__}:{error}")
+            break
+        if is_no_error(response):
+            break
+        errors.append(response)
+    return errors
+
+
+def response_preview(text: str, limit: int = 180) -> str:
+    compact = str(text).replace("\r", "\\r").replace("\n", "\\n")
+    return compact[:limit] + ("..." if len(compact) > limit else "")
+
+
+def format_command(template: str, context: dict[str, Any]) -> str:
+    try:
+        return str(template).format(**context)
+    except Exception as error:
+        raise ValueError(f"SCPI命令模板格式化失败：{template}：{error}") from error
+
+
+def save_raw_response(strategy_dir: Path, filename: str, response: str | bytes) -> str:
+    path = strategy_dir / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(response, bytes):
+        path.write_bytes(response)
+    else:
+        path.write_text(str(response), encoding="utf-8")
+    return str(path)
+
+
+def execute_step(
+    instrument: Any,
+    step: dict[str, Any],
+    *,
+    strategy_name: str,
+    strategy_dir: Path,
+    context: dict[str, Any],
+    config: dict[str, Any],
+    logger: DebugLogger,
+) -> str | bytes | None:
+    name = str(step.get("name", "unnamed"))
+    operation = str(step.get("operation", "write")).strip().lower()
+    required = bool(step.get("required", True))
+    timeout_ms = int(step.get("timeout_ms", config["uts"]["control_timeout_ms"]))
+    command = format_command(str(step.get("command", "")), context)
+    blocked = command_is_blocked(command, config) if command else ""
+    if blocked:
+        raise StrategyError(f"命令被安全规则禁止：{command}，命中={blocked}")
+
+    response: str | bytes | None = None
+    raw_file = ""
+    exception_text = ""
+    start = time.perf_counter()
+    try:
+        if operation == "sleep":
+            duration = float(step.get("seconds", step.get("wait_after_s", 0.0)))
+            time.sleep(max(0.0, duration))
+            response = f"slept {duration:.6f} s"
+        elif operation == "write":
+            with temporary_timeout(instrument, timeout_ms):
+                instrument.write(command)
+            response = ""
+        elif operation == "query_text":
+            with temporary_timeout(instrument, timeout_ms):
+                response = str(instrument.query(command))
+        elif operation == "query_raw":
+            with temporary_timeout(instrument, timeout_ms):
+                instrument.write(command)
+                response = bytes(instrument.read_raw())
+        else:
+            raise ValueError(f"不支持的operation：{operation}")
+
+        save_as = str(step.get("save_as", "")).strip()
+        if save_as:
+            raw_file = save_raw_response(strategy_dir, save_as, response or "")
+    except Exception as error:
+        exception_text = f"{type(error).__name__}: {error}"
+
+    duration_s = time.perf_counter() - start
+    errors_after = drain_errors(instrument, config)
+    if errors_after and not exception_text:
+        exception_text = "SCPI_ERROR: " + " | ".join(errors_after)
+    ok = not bool(exception_text)
+
+    response_length = len(response) if response is not None else 0
+    preview_source = (
+        response.decode("latin1", errors="replace")
+        if isinstance(response, bytes)
+        else str(response or "")
+    )
+    logger.step({
+        "timestamp": now_text(),
+        "level": "OK" if ok else "ERROR",
+        "strategy": strategy_name,
+        "name": name,
+        "operation": operation,
+        "command": command,
+        "required": required,
+        "timeout_ms": timeout_ms,
+        "duration_s": f"{duration_s:.6f}",
+        "ok": ok,
+        "response_length": response_length,
+        "response_preview": response_preview(preview_source),
+        "raw_file": raw_file,
+        "scpi_errors": " | ".join(errors_after),
+        "exception": exception_text,
+    })
+
+    wait_after = float(step.get("wait_after_s", 0.0))
+    if wait_after > 0:
+        time.sleep(wait_after)
+    if required and not ok:
+        raise StrategyError(
+            f"必要步骤失败：{strategy_name}/{name}：{exception_text}"
+        )
+    return response
+
+def execute_sequence(
+    instrument: Any,
+    steps: Iterable[dict[str, Any]],
+    *,
+    strategy_name: str,
+    strategy_dir: Path,
+    context: dict[str, Any],
+    config: dict[str, Any],
+    logger: DebugLogger,
+) -> dict[str, str | bytes | None]:
+    responses: dict[str, str | bytes | None] = {}
+    for step in steps:
+        name = str(step.get("name", "unnamed"))
+        responses[name] = execute_step(
+            instrument,
+            step,
+            strategy_name=strategy_name,
+            strategy_dir=strategy_dir,
+            context=context,
+            config=config,
+            logger=logger,
+        )
+    return responses
+
+
+def parse_ascii_values(response: str | bytes) -> np.ndarray:
+    if isinstance(response, bytes):
+        text = response.decode("ascii", errors="replace")
+    else:
+        text = str(response)
+    text = text.strip()
+    if not text:
+        raise ValueError("原始响应为空")
+    if text.startswith("#"):
+        raise ValueError("检测到IEEE二进制块；当前YAML应使用ASCII，原始字节已经保存")
+    normalized = text.replace("\r", "\n")
+    tokens = [token for token in re.split(r"[,;\s]+", normalized) if token]
+    if not tokens:
+        raise ValueError("未找到可解析数值")
+    values = []
+    for index, token in enumerate(tokens):
+        try:
+            values.append(float(token))
+        except ValueError as error:
+            raise ValueError(f"第{index}个token不是数值：{token!r}") from error
+    return np.asarray(values, dtype=np.float64)
+
+
+def finite_runs(mask: np.ndarray, maximum_runs: int = 20) -> list[dict[str, int]]:
+    mask = np.asarray(mask, dtype=bool)
+    result: list[dict[str, int]] = []
+    start: int | None = None
+    for index, value in enumerate(mask):
+        if value and start is None:
+            start = index
+        if start is not None and (not value or index == mask.size - 1):
+            end = index if value and index == mask.size - 1 else index - 1
+            result.append({"start": int(start), "end": int(end), "length": int(end - start + 1)})
+            start = None
+            if len(result) >= maximum_runs:
+                break
+    return result
+
+
+def candidate_interleaved(values: np.ndarray, offset: int) -> dict[str, Any]:
+    usable = values[offset:]
+    pair_count = usable.size // 2
+    if pair_count <= 0:
+        return {"layout": "interleaved", "offset": offset, "valid_points": 0, "pair_count": 0}
+    i_values = usable[: 2 * pair_count : 2]
+    q_values = usable[1 : 2 * pair_count : 2]
+    finite = np.isfinite(i_values) & np.isfinite(q_values)
+    iq = i_values[finite] + 1j * q_values[finite]
+    return {
+        "layout": "interleaved",
+        "offset": int(offset),
+        "pair_count": int(pair_count),
+        "valid_points": int(iq.size),
+        "finite_pair_fraction": float(iq.size / pair_count),
+        "iq": iq,
+    }
+
+
+def candidate_split(values: np.ndarray, offset: int) -> dict[str, Any]:
+    usable = values[offset:]
+    pair_count = usable.size // 2
+    if pair_count <= 0:
+        return {"layout": "split", "offset": offset, "valid_points": 0, "pair_count": 0}
+    i_values = usable[:pair_count]
+    q_values = usable[pair_count : 2 * pair_count]
+    finite = np.isfinite(i_values) & np.isfinite(q_values)
+    iq = i_values[finite] + 1j * q_values[finite]
+    return {
+        "layout": "split",
+        "offset": int(offset),
+        "pair_count": int(pair_count),
+        "valid_points": int(iq.size),
+        "finite_pair_fraction": float(iq.size / pair_count),
+        "iq": iq,
+    }
+
+
+def robust_complex_metrics(iq: np.ndarray) -> dict[str, float | int]:
+    iq = np.asarray(iq, dtype=np.complex128)
+    if iq.size == 0:
+        return {
+            "magnitude_rms": 0.0,
+            "magnitude_peak": 0.0,
+            "maximum_abs_component": 0.0,
+            "i_mean": math.nan,
+            "q_mean": math.nan,
+            "nonzero_points": 0,
+        }
+    magnitude = np.abs(iq)
+    peak = float(np.max(magnitude))
+    if peak > 0.0 and np.isfinite(peak):
+        rms = float(peak * np.sqrt(np.mean((magnitude / peak) ** 2)))
+    else:
+        rms = 0.0
+    maximum_abs_component = float(
+        max(float(np.max(np.abs(iq.real))), float(np.max(np.abs(iq.imag))))
+    )
+    return {
+        "magnitude_rms": rms,
+        "magnitude_peak": peak,
+        "maximum_abs_component": maximum_abs_component,
+        "i_mean": float(np.mean(iq.real)),
+        "q_mean": float(np.mean(iq.imag)),
+        "nonzero_points": int(np.count_nonzero(magnitude > 0.0)),
+    }
+
+
+def summarize_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+    iq = np.asarray(candidate.get("iq", np.array([], dtype=np.complex128)))
+    summary = {key: value for key, value in candidate.items() if key != "iq"}
+    summary.update(robust_complex_metrics(iq))
+    return summary
+
+
+def analyze_waveform0(
+    response: str | bytes,
+    *,
+    analysis_config: dict[str, Any],
+    attempt_dir: Path,
+    expected_sample_points: int | None,
+) -> tuple[dict[str, Any], np.ndarray]:
+    values = parse_ascii_values(response)
+    finite_mask = np.isfinite(values)
+
+    primary = candidate_interleaved(values, 0)
+    primary_iq = np.asarray(primary.get("iq", np.array([], dtype=np.complex128)))
+    primary_summary = summarize_candidate(primary)
+
+    max_skip = min(
+        int(analysis_config.get("maximum_header_values_to_skip_for_diagnostics", 32)),
+        max(0, values.size - 2),
+    )
+    diagnostic_candidates: list[dict[str, Any]] = []
+    for offset in range(max_skip + 1):
+        diagnostic_candidates.append(candidate_interleaved(values, offset))
+        diagnostic_candidates.append(candidate_split(values, offset))
+    best_diagnostic = max(
+        diagnostic_candidates,
+        key=lambda item: (
+            float(item.get("finite_pair_fraction", 0.0)),
+            int(item.get("valid_points", 0)),
+            -int(item.get("offset", 0)),
+            1 if str(item.get("layout")) == "interleaved" else 0,
+        ),
+    )
+    best_diagnostic_summary = summarize_candidate(best_diagnostic)
+
+    expected_total_values = (
+        int(expected_sample_points) * 2
+        if expected_sample_points is not None and expected_sample_points > 0
+        else None
+    )
+    count_matches = (
+        expected_total_values is not None and values.size == expected_total_values
+    )
+    required_layout = str(analysis_config.get("required_layout", "interleaved"))
+    required_offset = int(analysis_config.get("required_offset", 0))
+    minimum_points = int(analysis_config["minimum_valid_complex_points"])
+    minimum_fraction = float(analysis_config["minimum_finite_pair_fraction"])
+    minimum_rms = float(analysis_config["minimum_nonzero_rms"])
+    maximum_abs_component = float(analysis_config["maximum_abs_component"])
+    require_exact_count = bool(analysis_config.get("require_exact_value_count", True))
+
+    reasons: list[str] = []
+    if required_layout != "interleaved" or required_offset != 0:
+        reasons.append("当前脚本只支持官方I0,Q0交织格式且offset=0")
+    if require_exact_count and not count_matches:
+        reasons.append(
+            f"WAVeform0数值数不等于2×采样点数：actual={values.size}, "
+            f"expected={expected_total_values}"
+        )
+    if int(primary_summary.get("valid_points", 0)) < minimum_points:
+        reasons.append(
+            f"完整有限复数点不足：{primary_summary.get('valid_points', 0)} < {minimum_points}"
+        )
+    if float(primary_summary.get("finite_pair_fraction", 0.0)) < minimum_fraction:
+        reasons.append(
+            "有限I/Q对比例不足："
+            f"{primary_summary.get('finite_pair_fraction', 0.0):.6f} < {minimum_fraction:.6f}"
+        )
+    if float(primary_summary.get("magnitude_rms", 0.0)) < minimum_rms:
+        reasons.append(
+            f"复数I/Q RMS过低：{primary_summary.get('magnitude_rms', 0.0):.6e} < {minimum_rms:.6e}"
+        )
+    if float(primary_summary.get("maximum_abs_component", math.inf)) > maximum_abs_component:
+        reasons.append(
+            "I/Q分量出现异常超大值："
+            f"{primary_summary.get('maximum_abs_component')} > {maximum_abs_component}"
+        )
+
+    data_valid = not reasons
+    nonfinite_indices = np.flatnonzero(~finite_mask)
+    summary = {
+        "total_values": int(values.size),
+        "expected_sample_points": expected_sample_points,
+        "expected_total_values": expected_total_values,
+        "exact_value_count_matches": bool(count_matches),
+        "finite_values": int(np.count_nonzero(finite_mask)),
+        "nan_values": int(np.count_nonzero(np.isnan(values))),
+        "positive_inf_values": int(np.count_nonzero(np.isposinf(values))),
+        "negative_inf_values": int(np.count_nonzero(np.isneginf(values))),
+        "finite_fraction": float(np.mean(finite_mask)),
+        "first_nonfinite_indices": [int(item) for item in nonfinite_indices[:20]],
+        "finite_runs": finite_runs(finite_mask),
+        "first_values": [
+            float(item)
+            for item in values[: int(analysis_config["raw_preview_values"])]
+        ],
+        "last_values": [
+            float(item)
+            for item in values[-int(analysis_config["raw_preview_values"]):]
+        ],
+        "official_interleaved_candidate": primary_summary,
+        "best_diagnostic_candidate": best_diagnostic_summary,
+        "data_valid": data_valid,
+        "validation_reasons": reasons,
+        "success_criteria": {
+            "required_layout": required_layout,
+            "required_offset": required_offset,
+            "require_exact_value_count": require_exact_count,
+            "minimum_valid_complex_points": minimum_points,
+            "minimum_finite_pair_fraction": minimum_fraction,
+            "minimum_nonzero_rms": minimum_rms,
+            "maximum_abs_component": maximum_abs_component,
+        },
+        "candidate_summaries": [
+            summarize_candidate(item) for item in diagnostic_candidates
+        ],
+    }
+    save_yaml(attempt_dir / "waveform0_analysis.yaml", summary)
+
+    candidate_csv = attempt_dir / "iq_layout_candidates.csv"
+    with candidate_csv.open("w", encoding="utf-8-sig", newline="") as file:
+        fieldnames = [
+            "layout", "offset", "pair_count", "valid_points",
+            "finite_pair_fraction", "magnitude_rms", "magnitude_peak",
+            "maximum_abs_component", "nonzero_points",
+        ]
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        for item in summary["candidate_summaries"]:
+            writer.writerow({name: item.get(name, "") for name in fieldnames})
+
+    preview_iq = np.asarray(best_diagnostic.get("iq", np.array([], dtype=np.complex128)))
+    if preview_iq.size:
+        preview_points = min(
+            int(analysis_config["save_candidate_preview_points"]),
+            preview_iq.size,
+        )
+        preview = np.column_stack((
+            np.arange(preview_points, dtype=np.int64),
+            preview_iq[:preview_points].real,
+            preview_iq[:preview_points].imag,
+            np.abs(preview_iq[:preview_points]),
+        ))
+        np.savetxt(
+            attempt_dir / "best_iq_candidate_preview.csv",
+            preview,
+            delimiter=",",
+            header="index,i,q,magnitude",
+            comments="",
+            fmt=["%d", "%.12e", "%.12e", "%.12e"],
+        )
+    return summary, primary_iq
+
+
+def parse_waveform1(
+    response: str | bytes,
+    attempt_dir: Path,
+    analysis_config: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        values = parse_ascii_values(response)
+        names = (
+            "sample_interval_s", "active_power", "average_active_power",
+            "sample_points", "peak_to_average_ratio", "maximum_power", "latest_power",
+        )
+        fields = {
+            (names[index] if index < len(names) else f"extra_{index}"): float(value)
+            for index, value in enumerate(values)
+        }
+        reasons: list[str] = []
+        sample_interval = float(values[0]) if values.size >= 1 else math.nan
+        active_power = float(values[1]) if values.size >= 2 else math.nan
+        sample_points_raw = float(values[3]) if values.size >= 4 else math.nan
+        sample_points_integer: int | None = None
+
+        if values.size < 4:
+            reasons.append(f"WAVeform1字段不足：{values.size} < 4")
+        if not np.isfinite(sample_interval) or sample_interval <= 0.0:
+            reasons.append(f"单点采样时间无效：{sample_interval}")
+        if bool(analysis_config.get("require_active_power_finite", True)) and not np.isfinite(active_power):
+            reasons.append(f"Active Power不是有限值：{active_power}")
+        if not np.isfinite(sample_points_raw) or sample_points_raw <= 0.0:
+            reasons.append(f"采样点数无效：{sample_points_raw}")
+        else:
+            rounded = int(round(sample_points_raw))
+            tolerance = float(analysis_config.get("sample_points_integer_tolerance", 1.0e-6))
+            if abs(sample_points_raw - rounded) > tolerance:
+                reasons.append(f"采样点数不是整数：{sample_points_raw}")
+            else:
+                sample_points_integer = rounded
+                minimum_points = int(analysis_config.get("minimum_sample_points", 1))
+                if rounded < minimum_points:
+                    reasons.append(f"采样点数过少：{rounded} < {minimum_points}")
+
+        result = {
+            "parse_ok": True,
+            "field_count": int(values.size),
+            "fields": fields,
+            "nonfinite_indices": [
+                int(item) for item in np.flatnonzero(~np.isfinite(values))
+            ],
+            "sample_points_integer": sample_points_integer,
+            "info_valid": not reasons,
+            "validation_reasons": reasons,
+        }
+        if np.isfinite(sample_interval) and sample_interval > 0.0:
+            result["sample_rate_sps"] = float(1.0 / sample_interval)
+    except Exception as error:
+        result = {
+            "parse_ok": False,
+            "info_valid": False,
+            "validation_reasons": [f"{type(error).__name__}: {error}"],
+            "error": f"{type(error).__name__}: {error}",
+            "sample_points_integer": None,
+        }
+    save_yaml(attempt_dir / "waveform1_analysis.yaml", result)
+    return result
+
+
+def save_valid_complex_iq(
+    attempt_dir: Path,
+    iq: np.ndarray,
+    *,
+    waveform1: dict[str, Any],
+) -> dict[str, str]:
+    iq = np.asarray(iq, dtype=np.complex128)
+    npz_path = attempt_dir / "valid_complex_iq.npz"
+    csv_path = attempt_dir / "valid_complex_iq.csv"
+    np.savez_compressed(
+        npz_path,
+        complex_iq=iq,
+        i=iq.real,
+        q=iq.imag,
+        sample_rate_sps=float(waveform1.get("sample_rate_sps", math.nan)),
+        layout="interleaved",
+        offset=0,
+    )
+    np.savetxt(
+        csv_path,
+        np.column_stack((np.arange(iq.size), iq.real, iq.imag)),
+        delimiter=",",
+        header="index,i,q",
+        comments="",
+        fmt=["%d", "%.12e", "%.12e"],
+    )
+    return {"npz": str(npz_path), "csv": str(csv_path)}
+
+
+def analyze_capture_frame(
+    info_response: str | bytes,
+    iq_response: str | bytes,
+    *,
+    analysis_config: dict[str, Any],
+    attempt_dir: Path,
+) -> dict[str, Any]:
+    waveform1 = parse_waveform1(info_response, attempt_dir, analysis_config)
+    expected_points = waveform1.get("sample_points_integer")
+    waveform0, primary_iq = analyze_waveform0(
+        iq_response,
+        analysis_config=analysis_config,
+        attempt_dir=attempt_dir,
+        expected_sample_points=(int(expected_points) if expected_points is not None else None),
+    )
+    reasons: list[str] = []
+    reasons.extend(str(item) for item in waveform1.get("validation_reasons", []))
+    reasons.extend(str(item) for item in waveform0.get("validation_reasons", []))
+    success = bool(waveform1.get("info_valid", False) and waveform0.get("data_valid", False))
+    valid_files: dict[str, str] = {}
+    if success:
+        valid_files = save_valid_complex_iq(
+            attempt_dir,
+            primary_iq,
+            waveform1=waveform1,
+        )
+    result = {
+        "success": success,
+        "validation_reasons": reasons,
+        "waveform1": waveform1,
+        "waveform0": waveform0,
+        "valid_iq_files": valid_files,
+    }
+    save_yaml(attempt_dir / "frame_validation.yaml", result)
+    return result
+
+
+def parse_spectrum1(
+    response: str | bytes,
+    output_dir: Path,
+    analysis_config: dict[str, Any],
+) -> dict[str, Any]:
+    """解析官方SPECtrum1结果字段。"""
+    try:
+        values = parse_ascii_values(response)
+        names = (
+            "frequency_peak_amplitude", "frequency_peak_hz",
+            "frequency_points", "frequency_start_hz", "frequency_step_hz",
+            "time_iq_points", "time_start_s", "time_step_s",
+            "time_iq_is_complex", "total_scan_time_s", "average_count",
+        )
+        fields = {
+            (names[index] if index < len(names) else f"extra_{index}"): float(value)
+            for index, value in enumerate(values)
+        }
+        reasons: list[str] = []
+        if values.size < 10:
+            reasons.append(f"SPECtrum1字段不足：{values.size} < 10")
+        points_raw = float(values[5]) if values.size > 5 else math.nan
+        time_step = float(values[7]) if values.size > 7 else math.nan
+        complex_flag = float(values[8]) if values.size > 8 else math.nan
+        points_integer: int | None = None
+        if not np.isfinite(points_raw) or points_raw <= 0:
+            reasons.append(f"时域I/Q点数无效：{points_raw}")
+        else:
+            rounded = int(round(points_raw))
+            tolerance = float(analysis_config.get("sample_points_integer_tolerance", 1.0e-6))
+            if abs(points_raw - rounded) > tolerance:
+                reasons.append(f"时域I/Q点数不是整数：{points_raw}")
+            else:
+                points_integer = rounded
+                minimum = int(analysis_config.get("minimum_sample_points", 1))
+                if rounded < minimum:
+                    reasons.append(f"时域I/Q点数过少：{rounded} < {minimum}")
+        if not np.isfinite(time_step) or time_step <= 0:
+            reasons.append(f"时域时间步进无效：{time_step}")
+        if not np.isfinite(complex_flag) or int(round(complex_flag)) != 1:
+            reasons.append(f"SPECtrum1复数标志不是1：{complex_flag}")
+        result = {
+            "parse_ok": True,
+            "field_count": int(values.size),
+            "fields": fields,
+            "time_iq_points_integer": points_integer,
+            "complex_flag": complex_flag,
+            "info_valid": not reasons,
+            "validation_reasons": reasons,
+            "nonfinite_indices": [int(i) for i in np.flatnonzero(~np.isfinite(values))],
+        }
+        if np.isfinite(time_step) and time_step > 0:
+            result["sample_rate_sps"] = float(1.0 / time_step)
+    except Exception as error:
+        result = {
+            "parse_ok": False,
+            "info_valid": False,
+            "validation_reasons": [f"{type(error).__name__}: {error}"],
+            "error": f"{type(error).__name__}: {error}",
+            "time_iq_points_integer": None,
+        }
+    save_yaml(output_dir / "spectrum1_analysis.yaml", result)
+    return result
+
+
+def analyze_spectrum_bundle(
+    responses: dict[str, Any],
+    config: dict[str, Any],
+    output_dir: Path,
+) -> dict[str, Any]:
+    info_raw = responses.get("fetch_spectrum1", {}).get("response")
+    if info_raw is None:
+        result = {"mode": "spectrum", "success": False, "validation_reasons": ["SPECtrum1无响应"]}
+        save_yaml(output_dir / "capture_summary.yaml", result)
+        return result
+    info_dir = output_dir / "spectrum1"
+    info_dir.mkdir(parents=True, exist_ok=True)
+    info = parse_spectrum1(info_raw, info_dir, config["analysis"])
+    points = info.get("time_iq_points_integer")
+    fs = float(info.get("sample_rate_sps", math.nan))
+    sources: dict[str, Any] = {}
+    for name in ("fetch_spectrum0", "fetch_spectrum3"):
+        source_dir = output_dir / name
+        source_dir.mkdir(parents=True, exist_ok=True)
+        raw = responses.get(name, {}).get("response")
+        if raw is None:
+            sources[name] = {"valid_iq": False, "validation_reasons": [f"{name}无响应"]}
+            continue
+        analysis0, iq = analyze_waveform0(
+            raw,
+            analysis_config=config["analysis"],
+            attempt_dir=source_dir,
+            expected_sample_points=int(points) if points is not None else None,
+        )
+        valid = bool(info.get("info_valid") and analysis0.get("data_valid"))
+        files: dict[str, str] = {}
+        if valid:
+            files = save_valid_complex_iq(
+                source_dir, iq,
+                waveform1={"sample_rate_sps": fs},
+            )
+        sources[name] = {
+            "valid_iq": valid,
+            "analysis": analysis0,
+            "valid_iq_files": files,
+            "raw_sha256": responses.get(name, {}).get("sha256", ""),
+        }
+    result = {
+        "mode": "spectrum",
+        "success": any(bool(item.get("valid_iq")) for item in sources.values()),
+        "info": info,
+        "sample_rate_sps": fs,
+        "expected_points": points,
+        "sources": sources,
+        "raw": {
+            key: {
+                "length": int(value.get("response_length", 0)),
+                "sha256": str(value.get("sha256", "")),
+                "file": str(value.get("raw_file", "")),
+            }
+            for key, value in responses.items()
+        },
+    }
+    save_yaml(output_dir / "capture_summary.yaml", result)
+    return result
+
+
+def analyze_waveform_bundle_v15(
+    responses: dict[str, Any],
+    config: dict[str, Any],
+    output_dir: Path,
+) -> dict[str, Any]:
+    base = _analyze_bundle_responses(responses, config, output_dir)
+    frame = base.get("frame", {})
+    source = {
+        "valid_iq": bool(frame.get("success")),
+        "valid_iq_files": frame.get("valid_iq_files", {}),
+        "raw_sha256": responses.get("fetch_waveform0", {}).get("sha256", ""),
+        "analysis": frame.get("waveform0", {}),
+    }
+    return {
+        "mode": "waveform",
+        "success": bool(source["valid_iq"]),
+        "info": frame.get("waveform1", {}),
+        "sample_rate_sps": float(frame.get("waveform1", {}).get("sample_rate_sps", math.nan)),
+        "expected_points": frame.get("waveform1", {}).get("sample_points_integer"),
+        "sources": {"fetch_waveform0": source},
+        "base": base,
+        "raw": base.get("raw", {}),
+    }
+
+
+def capture_mode_fetch_repeats(
+    instrument: Any,
+    config: dict[str, Any],
+    output_root: Path,
+    logger: DebugLogger,
+    label: str,
+    mode: str,
+) -> dict[str, Any]:
+    mode_cfg = config[mode]
+    count = int(mode_cfg["fetch_repeat_count"])
+    repeats: list[dict[str, Any]] = []
+    for index in range(count):
+        repeat_dir = output_root / f"repeat_{index + 1:02d}"
+        repeat_dir.mkdir(parents=True, exist_ok=True)
+        responses: dict[str, Any] = {}
+        for item in mode_cfg["fetch_queries"]:
+            result = query_uts_readonly(
+                instrument,
+                command=str(item["command"]),
+                name=str(item["name"]),
+                timeout_ms=int(item.get("timeout_ms", config["uts"]["acquisition_timeout_ms"])),
+                required=bool(item.get("required", False)),
+                output_dir=repeat_dir,
+                logger=logger,
+                stage=f"fetch_{mode}_{label}_repeat_{index+1:02d}",
+            )
+            responses[str(item["name"])] = result
+        if mode == "spectrum":
+            analysis = analyze_spectrum_bundle(responses, config, repeat_dir)
+        else:
+            analysis = analyze_waveform_bundle_v15(responses, config, repeat_dir)
+        repeats.append(analysis)
+        if index + 1 < count:
+            time.sleep(float(mode_cfg.get("fetch_repeat_delay_s", 0.5)))
+    summary = {
+        "mode": mode,
+        "label": label,
+        "repeat_count": count,
+        "valid_repeat_count": int(sum(bool(item.get("success")) for item in repeats)),
+        "repeats": repeats,
+    }
+    save_yaml(output_root / "fetch_repeats_summary.yaml", summary)
+    return summary
+
+
+def run_generic_read_probe(
+    config: dict[str, Any],
+    output_root: Path,
+    logger: DebugLogger,
+    label: str,
+    mode: str,
+    expected_sample_points: int | None,
+    sample_rate_sps: float | None,
+) -> dict[str, Any]:
+    output_root.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = {}
+    for item in config[mode]["read_queries"]:
+        name = str(item["name"])
+        query_dir = output_root / name
+        query_dir.mkdir(parents=True, exist_ok=True)
+        request = {
+            "resource": config["uts"]["resource"],
+            "visa_backend": config["uts"]["visa_backend"],
+            "expected_model": config["uts"]["expected_model"],
+            "expected_serial_number": config["uts"]["expected_serial_number"],
+            "visa_timeout_ms": int(config["read_probe"]["visa_timeout_ms"]),
+            "query_timeout_ms": int(item.get("query_timeout_ms", config["read_probe"]["query_timeout_ms"])),
+            "query_name": name,
+            "query_command": str(item["command"]),
+            "output_dir": str(query_dir),
+        }
+        request_path = query_dir / "worker_request.yaml"
+        save_yaml(request_path, request)
+        env = os.environ.copy()
+        env["UTS_IQ_READ_WORKER"] = "1"
+        env["UTS_IQ_READ_WORKER_REQUEST"] = str(request_path)
+        hard_timeout = float(item.get("hard_timeout_s", config["read_probe"]["hard_timeout_s"]))
+        logger.message(f"启动{mode}/{label}的READ隔离子进程{name}：{item['command']}，hard_timeout={hard_timeout}s")
+        status: dict[str, Any] = {"name": name, "command": item["command"], "valid_iq": False}
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve())],
+                env=env, cwd=str(PROJECT_ROOT), capture_output=True, text=True,
+                timeout=hard_timeout, check=False,
+            )
+            (query_dir / "worker_stdout.txt").write_text(completed.stdout or "", encoding="utf-8")
+            (query_dir / "worker_stderr.txt").write_text(completed.stderr or "", encoding="utf-8")
+            status["process_returncode"] = int(completed.returncode)
+            result_path = query_dir / "worker_result.yaml"
+            if result_path.exists():
+                status.update(yaml.safe_load(result_path.read_text(encoding="utf-8")) or {})
+            else:
+                status["status"] = "worker_result_missing"
+        except subprocess.TimeoutExpired as error:
+            status.update({"status": "hard_timeout", "error": f"超过硬超时{hard_timeout}s，子进程已终止"})
+            stdout = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+            stderr = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+            (query_dir / "worker_stdout.txt").write_text(stdout, encoding="utf-8")
+            (query_dir / "worker_stderr.txt").write_text(stderr, encoding="utf-8")
+        raw_path = query_dir / "raw_response.txt"
+        if status.get("status") == "success" and raw_path.exists():
+            raw = raw_path.read_text(encoding="utf-8")
+            try:
+                if "spectrum1" in name:
+                    info = parse_spectrum1(raw, query_dir, config["analysis"])
+                    status["analysis"] = info
+                elif "waveform1" in name:
+                    info = parse_waveform1(raw, query_dir, config["analysis"])
+                    status["analysis"] = info
+                elif "waveform2" in name:
+                    status["analysis"] = analyze_waveform2(
+                        raw, analysis_config=config["analysis"], output_dir=query_dir,
+                        expected_sample_points=expected_sample_points,
+                    )
+                elif "spectrum0" in name or "spectrum3" in name or "waveform0" in name:
+                    analysis0, iq = analyze_waveform0(
+                        raw, analysis_config=config["analysis"], attempt_dir=query_dir,
+                        expected_sample_points=expected_sample_points,
+                    )
+                    status["analysis"] = analysis0
+                    status["valid_iq"] = bool(analysis0.get("data_valid"))
+                    if status["valid_iq"]:
+                        status["valid_iq_files"] = save_valid_complex_iq(
+                            query_dir, iq,
+                            waveform1={"sample_rate_sps": sample_rate_sps if sample_rate_sps is not None else math.nan},
+                        )
+            except Exception as error:
+                status["analysis_error"] = f"{type(error).__name__}: {error}"
+        results[name] = status
+        save_yaml(query_dir / "parent_probe_summary.yaml", status)
+        logger.message(
+            f"{mode}/{label}的READ子进程{name}结束：status={status.get('status')}，valid_iq={status.get('valid_iq')}",
+            level="OK" if status.get("status") == "success" else "WARNING",
+        )
+    summary = {"mode": mode, "label": label, "queries": results, "strict_query_only": True}
+    save_yaml(output_root / "read_probe_summary.yaml", summary)
+    return summary
+
+
+def _record_from_files(files: dict[str, Any], raw_sha: str, source: str, config: dict[str, Any]) -> dict[str, Any] | None:
+    iq, fs = load_iq_from_valid_files(files)
+    if iq is None or fs is None or not np.isfinite(fs):
+        return None
+    return {
+        "source": source,
+        "iq": iq,
+        "sample_rate_sps": float(fs),
+        "sample_points": int(iq.size),
+        "rms": float(np.sqrt(np.mean(np.abs(iq) ** 2))),
+        "spectral": spectral_metrics(iq, float(fs), config),
+        "raw_sha256": raw_sha,
+    }
+
+
+def collect_mode_records(fetch_summary: dict[str, Any], read_summary: dict[str, Any], config: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    records: dict[str, list[dict[str, Any]]] = {}
+    for repeat in fetch_summary.get("repeats", []):
+        for name, item in repeat.get("sources", {}).items():
+            if not bool(item.get("valid_iq")):
+                continue
+            record = _record_from_files(item.get("valid_iq_files", {}), str(item.get("raw_sha256", "")), f"FETCH:{name}", config)
+            if record is not None:
+                records.setdefault(f"FETCH:{name}", []).append(record)
+    for name, item in read_summary.get("queries", {}).items():
+        if not bool(item.get("valid_iq")):
+            continue
+        record = _record_from_files(item.get("valid_iq_files", {}), str(item.get("sha256", "")), f"READ:{name}", config)
+        if record is not None:
+            # repeat1/repeat2归并为同一个源。
+            key = re.sub(r"_repeat\d+$", "", f"READ:{name}")
+            records.setdefault(key, []).append(record)
+    return records
+
+
+def evaluate_mode_path(
+    mode: str,
+    fetch_a: dict[str, Any], read_a: dict[str, Any],
+    fetch_b: dict[str, Any], read_b: dict[str, Any],
+    state_a: dict[str, Any], state_b: dict[str, Any],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    a_sources = collect_mode_records(fetch_a, read_a, config)
+    b_sources = collect_mode_records(fetch_b, read_b, config)
+    common = [key for key in a_sources if key in b_sources]
+    priority = []
+    if mode == "spectrum":
+        priority = ["FETCH:fetch_spectrum0", "FETCH:fetch_spectrum3", "READ:read_spectrum0", "READ:read_spectrum3"]
+    else:
+        priority = ["FETCH:fetch_waveform0", "READ:read_waveform0"]
+    ordered = [key for key in priority if key in common] + [key for key in common if key not in priority]
+    candidates: dict[str, Any] = {}
+    selected = ""
+    for key in ordered:
+        stable_a = assess_repeat_stability(a_sources[key], config)
+        stable_b = assess_repeat_stability(b_sources[key], config)
+        ab = assess_ab_difference(
+            a_sources[key][0] if a_sources[key] else None,
+            b_sources[key][0] if b_sources[key] else None,
+            config,
+        )
+        success = bool(stable_a.get("stable") and stable_b.get("stable") and ab.get("distinguishable"))
+        candidates[key] = {"success": success, "stability_A": stable_a, "stability_B": stable_b, "AB_difference": ab}
+        if success and not selected:
+            selected = key
+    expected_cfg = "SPECTRUM" if mode == "spectrum" else "WAVEFORM"
+    cfg_a = str(state_a.get("configuration", "")).upper()
+    cfg_b = str(state_b.get("configuration", "")).upper()
+    result = {
+        "mode": mode,
+        "success": bool(selected),
+        "selected_source": selected,
+        "candidate_sources": candidates,
+        "available_sources_A": {key: len(value) for key, value in a_sources.items()},
+        "available_sources_B": {key: len(value) for key, value in b_sources.items()},
+        "state_A_configuration": cfg_a,
+        "state_B_configuration": cfg_b,
+        "configuration_matches_expected_A": expected_cfg in cfg_a,
+        "configuration_matches_expected_B": expected_cfg in cfg_b,
+    }
+    return result
+
+def make_vxg_runtime_config(config: dict[str, Any]):
+    from instrument_control.keysight_m9484c_vxg_iq_waveform_control import (
+        KeysightM9484CVXGIQRuntimeConfig,
+    )
+    vxg = config["vxg"]
+    safety = config["safety"]
+    return KeysightM9484CVXGIQRuntimeConfig(
+        resource=str(vxg["resource"]),
+        visa_backend=str(vxg["visa_backend"]),
+        timeout_ms=int(vxg["timeout_ms"]),
+        expected_model=str(vxg["expected_model"]),
+        expected_serial_number=str(vxg["expected_serial_number"]),
+        rf_channel=int(vxg["rf_channel"]),
+        signal_group=int(vxg["signal_group"]),
+        signal_index=int(vxg["signal_index"]),
+        waveform_basename=str(vxg["waveform_basename"]),
+        waveform_msus=str(vxg["waveform_msus"]).upper(),
+        sample_rate_sps=float(vxg["sample_rate_sps"]),
+        baseband_tone_hz=0.0,
+        duration_s=float(vxg["sample_count"]) / float(vxg["sample_rate_sps"]),
+        amplitude_peak=float(vxg["amplitude_peak"]),
+        initial_phase_rad=0.0,
+        csv_decimal_places=int(vxg["csv_decimal_places"]),
+        minimum_samples_project=1024,
+        require_multiple_of_samples=8,
+        waveform_extension_method="REPEAT",
+        allow_nonvolatile_upload=bool(safety["allow_nonvolatile_upload"]),
+        delete_existing_same_name_before_upload=bool(vxg["delete_existing_same_name_before_upload"]),
+        keep_uploaded_file_after_step7b=not bool(vxg["delete_test_waveform_after_run"]),
+        select_waveform_after_upload=True,
+        set_waveform_header_sample_rate=True,
+        set_waveform_header_rms=True,
+        center_frequency_hz=float(vxg["carrier_frequency_hz"]),
+        output_power_dbm=float(vxg["output_power_dbm"]),
+        enable_rf_output=bool(safety["enable_vxg_rf"]),
+        physical_connection_confirmed=bool(safety["physical_connection_confirmed"]),
+        trigger_type="CONTINUOUS",
+        continuous_mode="FREE",
+        delete_project_waveform_after_step7c=bool(vxg["delete_test_waveform_after_run"]),
+        restore_vxg_signal_state_after_step7c=True,
+        save_local_csv=True,
+        save_local_npz=True,
+        save_local_png=False,
+        error_query_vxg=":SYSTem:ERRor?",
+        maximum_error_reads=30,
+        hard_limit_dbm=float(vxg["hard_limit_dbm"]),
+        termination_confirmed=bool(safety["splitter_outputs_terminated_confirmed"]),
+    )
+
+def verify_idn(idn: str, model: str, serial: str, label: str) -> None:
+    text = str(idn).upper()
+    if str(model).upper() not in text or str(serial).upper() not in text:
+        raise RuntimeError(f"{label}身份不匹配：{idn}")
+
+def open_and_start_vxg(config: dict[str, Any], payload: bytes, logger: DebugLogger):
+    from common.logging_utils import RunLogger
+    from common.visa_utils import open_visa_resource
+    from instrument_control.keysight_m9484c_vxg_iq_waveform_control import (
+        capture_keysight_m9484c_vxg_iq_signal_state,
+        configure_keysight_m9484c_vxg_uploaded_waveform_off,
+        upload_keysight_m9484c_vxg_ascii_waveform,
+    )
+    from instrument_control.keysight_m9484c_vxg_safe_cw_control import (
+        set_keysight_m9484c_vxg_channel_rf_output,
+    )
+    runtime = make_vxg_runtime_config(config)
+    bridge_logger = RunLogger(logger.text_path.parent / "vxg_module_logs", "vxg")
+    rm = inst = None
+    try:
+        rm, inst = open_visa_resource(runtime.resource, runtime.visa_backend, runtime.timeout_ms)
+        set_keysight_m9484c_vxg_channel_rf_output(inst, runtime.rf_channel, False, bridge_logger)
+        idn = str(inst.query("*IDN?")).strip()
+        verify_idn(idn, runtime.expected_model, runtime.expected_serial_number, "VXG")
+        original = capture_keysight_m9484c_vxg_iq_signal_state(inst, runtime)
+        upload_info = upload_keysight_m9484c_vxg_ascii_waveform(inst, runtime, payload, bridge_logger)
+        selection_info = configure_keysight_m9484c_vxg_uploaded_waveform_off(inst, runtime, bridge_logger)
+        prefix = runtime.group_signal_prefix
+        inst.write(f":SOURce:RF{runtime.rf_channel}:OUTPut OFF")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:FREQuency:MODE CW")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:POWer:MODE FIXed")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:FREQuency {runtime.center_frequency_hz:.12g}")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:POWer {runtime.output_power_dbm:.12g}")
+        inst.write(f"{prefix}:MODE WAVeform")
+        inst.write(f'{prefix}:WAVeform "{runtime.instrument_file_spec}"')
+        inst.write(f"{prefix}:WAVeform:SCLock:RATE {runtime.sample_rate_sps:.12g}")
+        inst.write(f"{prefix}:TRIGger:TYPE CONTinuous")
+        inst.write(f"{prefix}:TRIGger:TYPE:CONTinuous FREE")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:OUTPut:MODulation ON")
+        inst.write(f":SOURce:RF{runtime.rf_channel}:DM:STATe ON")
+        inst.write(f"{prefix} ON")
+        if str(inst.query("*OPC?")).strip() != "1":
+            raise RuntimeError("VXG I/Q配置*OPC?异常")
+        set_keysight_m9484c_vxg_channel_rf_output(inst, runtime.rf_channel, True, bridge_logger)
+        logger.message(
+            f"VXG低功率I/Q已开启：fc={runtime.center_frequency_hz:.3f} Hz，"
+            f"P={runtime.output_power_dbm:.3f} dBm",
+            level="OK",
+        )
+        return rm, inst, runtime, original, bridge_logger, {
+            "idn": idn,
+            "upload": upload_info,
+            "selection": selection_info,
+        }
+    except Exception:
+        bridge_logger.close()
+        if inst is not None:
+            try:
+                inst.write(":SOURce:RF1:OUTPut OFF")
+            except Exception:
+                pass
+            try:
+                inst.close()
+            except Exception:
+                pass
+        if rm is not None:
+            try:
+                rm.close()
+            except Exception:
+                pass
+        raise
+
+def _query_vxg_rf_off(instrument: Any, rf_channel: int) -> tuple[bool, str]:
+    """查询VXG RF状态；只把明确的0/OFF视为关闭。"""
+    response = str(
+        instrument.query(f":SOURce:RF{int(rf_channel)}:OUTPut?")
+    ).strip().upper()
+    return response in {"0", "OFF", "0.0"}, response
+
+def _force_vxg_rf_off(
+    instrument: Any,
+    runtime: Any,
+    config: dict[str, Any],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """多次执行RF OFF并查询复核，不依赖Signal或波形清理是否成功。"""
+    attempts: list[dict[str, Any]] = []
+    retries = max(1, int(config["vxg"].get("cleanup_rf_off_retries", 3)))
+    delay_s = max(0.0, float(config["vxg"].get("cleanup_retry_delay_s", 0.2)))
+    timeout_ms = max(1000, int(config["vxg"].get("cleanup_query_timeout_ms", 5000)))
+
+    for attempt_index in range(1, retries + 1):
+        item: dict[str, Any] = {"attempt": attempt_index, "write_ok": False, "rf_off": False}
+        try:
+            with temporary_timeout(instrument, timeout_ms):
+                instrument.write(f":SOURce:RF{runtime.rf_channel}:OUTPut OFF")
+                item["write_ok"] = True
+                try:
+                    item["opc"] = str(instrument.query("*OPC?")).strip()
+                except Exception as error:
+                    item["opc_warning"] = f"{type(error).__name__}: {error}"
+                rf_off, readback = _query_vxg_rf_off(instrument, runtime.rf_channel)
+                item["readback"] = readback
+                item["rf_off"] = rf_off
+        except Exception as error:
+            item["error"] = f"{type(error).__name__}: {error}"
+        attempts.append(item)
+        if bool(item.get("rf_off")):
+            return True, attempts
+        if attempt_index < retries:
+            time.sleep(delay_s)
+    return False, attempts
+
+def _drain_vxg_errors(instrument: Any, maximum_reads: int = 30) -> list[str]:
+    """读取VXG错误队列；返回非零错误，不把最终No error计入错误。"""
+    errors: list[str] = []
+    for _ in range(max(1, int(maximum_reads))):
+        try:
+            response = str(instrument.query(":SYSTem:ERRor?")).strip()
+        except Exception as error:
+            errors.append(f"ERROR_QUERY_FAILED:{type(error).__name__}:{error}")
+            break
+        if is_no_error(response):
+            break
+        errors.append(response)
+    return errors
+
+def _emergency_reopen_vxg_rf_off(
+    runtime: Any,
+    config: dict[str, Any],
+    logger: DebugLogger,
+) -> dict[str, Any]:
+    """原会话失效时重新连接VXG，仅执行安全关闭和状态复核。"""
+    result: dict[str, Any] = {
+        "attempted": True,
+        "connected": False,
+        "rf_off": False,
+        "attempts": [],
+        "warnings": [],
+    }
+    emergency_rm = emergency_inst = None
+    try:
+        from common.visa_utils import open_visa_resource
+
+        emergency_rm, emergency_inst = open_visa_resource(
+            runtime.resource,
+            runtime.visa_backend,
+            int(config["vxg"].get("cleanup_query_timeout_ms", 5000)),
+        )
+        result["connected"] = True
+        idn = str(emergency_inst.query("*IDN?")).strip()
+        verify_idn(idn, runtime.expected_model, runtime.expected_serial_number, "VXG应急连接")
+        result["idn"] = idn
+
+        # 安全优先：RF OFF是第一条设备状态命令。
+        rf_off, attempts = _force_vxg_rf_off(emergency_inst, runtime, config)
+        result["attempts"] = attempts
+
+        # RF已经明确关闭后，再关闭其余发射链状态。
+        prefix = runtime.group_signal_prefix
+        for command in (
+            f"{prefix} OFF",
+            f":SOURce:RF{runtime.rf_channel}:OUTPut:MODulation OFF",
+            f":SOURce:RF{runtime.rf_channel}:DM:STATe OFF",
+            f":SOURce:RF{runtime.rf_channel}:PULM:STATe OFF",
+        ):
+            try:
+                emergency_inst.write(command)
+            except Exception as error:
+                result["warnings"].append(
+                    f"{command}:{type(error).__name__}:{error}"
+                )
+
+        final_off, final_attempts = _force_vxg_rf_off(emergency_inst, runtime, config)
+        result["attempts"].extend(final_attempts)
+        result["rf_off"] = bool(rf_off or final_off)
+        result["scpi_errors"] = _drain_vxg_errors(
+            emergency_inst,
+            int(config["vxg"].get("maximum_error_reads", 30)),
+        )
+    except Exception as error:
+        result["warnings"].append(f"{type(error).__name__}: {error}")
+    finally:
+        if emergency_inst is not None:
+            try:
+                emergency_inst.close()
+            except Exception:
+                pass
+        # 不在这里关闭ResourceManager。PyVISA-py可能让多个ResourceManager共享
+        # 同一个底层会话；关闭它可能使尚待收尾的UTS会话失效。进程退出时会释放。
+        _ = emergency_rm
+
+    logger.message(
+        "VXG应急RF关闭："
+        f"connected={result['connected']}，rf_off={result['rf_off']}，"
+        f"warnings={result['warnings']}",
+        level="OK" if result["rf_off"] else "ERROR",
+    )
+    return result
+
+def cleanup_vxg(rm, inst, runtime, original, bridge_logger, config, logger, additional_delete_runtimes=None):
+    """先确认RF关闭，再恢复/删除波形，最后关闭VXG会话。"""
+    if inst is None:
+        return {
+            "rf_off": False,
+            "rf_off_confirmed": False,
+            "deleted": False,
+            "warnings": ["VXG会话为空，无法确认RF最终状态"],
+            "emergency_reopen": {"attempted": False},
+        }
+
+    from instrument_control.keysight_m9484c_vxg_iq_waveform_control import (
+        delete_keysight_m9484c_vxg_project_waveform,
+        restore_keysight_m9484c_vxg_iq_signal_state,
+    )
+
+    warnings: list[str] = []
+    deleted = False
+    deleted_files: dict[str, bool] = {}
+    rf_off = False
+    initial_rf_off_attempts: list[dict[str, Any]] = []
+    final_rf_off_attempts: list[dict[str, Any]] = []
+    scpi_errors: list[str] = []
+    emergency_result: dict[str, Any] = {"attempted": False}
+    prefix = runtime.group_signal_prefix
+
+    try:
+        # 第一优先级：在做任何恢复或文件操作前关闭RF并查询确认。
+        rf_off, initial_rf_off_attempts = _force_vxg_rf_off(inst, runtime, config)
+        if not rf_off:
+            warnings.append("原VXG会话未能在首轮确认RF为OFF")
+
+        # 即使后续某条命令失败，RF OFF已经先执行并查询。
+        for command in (
+            f"{prefix} OFF",
+            f":SOURce:RF{runtime.rf_channel}:OUTPut:MODulation OFF",
+            f":SOURce:RF{runtime.rf_channel}:DM:STATe OFF",
+            f":SOURce:RF{runtime.rf_channel}:PULM:STATe OFF",
+        ):
+            try:
+                inst.write(command)
+            except Exception as error:
+                warnings.append(f"{command}:{type(error).__name__}:{error}")
+
+        try:
+            warnings.extend(
+                restore_keysight_m9484c_vxg_iq_signal_state(
+                    inst, runtime, original
+                )
+            )
+        except Exception as error:
+            warnings.append(f"恢复VXG原始状态失败：{type(error).__name__}: {error}")
+
+        if bool(config["vxg"]["delete_test_waveform_after_run"]):
+            runtimes_to_delete = [runtime]
+            for extra_runtime in list(additional_delete_runtimes or []):
+                if extra_runtime is None:
+                    continue
+                if all(
+                    str(extra_runtime.instrument_file_spec) != str(item.instrument_file_spec)
+                    for item in runtimes_to_delete
+                ):
+                    runtimes_to_delete.append(extra_runtime)
+            for item_runtime in runtimes_to_delete:
+                try:
+                    item_deleted = delete_keysight_m9484c_vxg_project_waveform(
+                        inst, item_runtime, bridge_logger
+                    )
+                    deleted_files[str(item_runtime.instrument_file_spec)] = bool(item_deleted)
+                except Exception as error:
+                    deleted_files[str(item_runtime.instrument_file_spec)] = False
+                    warnings.append(
+                        f"删除测试波形{item_runtime.instrument_file_spec}失败："
+                        f"{type(error).__name__}: {error}"
+                    )
+            deleted = bool(deleted_files) and all(deleted_files.values())
+
+        # 文件清理后再次强制RF OFF，避免任何恢复动作改变发射状态。
+        final_off, final_rf_off_attempts = _force_vxg_rf_off(inst, runtime, config)
+        rf_off = bool(rf_off or final_off)
+        try:
+            scpi_errors = _drain_vxg_errors(
+                inst,
+                int(config["vxg"].get("maximum_error_reads", 30)),
+            )
+        except Exception as error:
+            warnings.append(f"读取VXG错误队列失败：{type(error).__name__}: {error}")
+    except Exception as error:
+        warnings.append(f"VXG原会话清理异常：{type(error).__name__}: {error}")
+    finally:
+        # 到这里才允许关闭VXG仪器会话。ResourceManager暂不关闭，
+        # 等UTS也完成SA恢复并关闭仪器会话后再统一关闭。
+        try:
+            inst.close()
+        except Exception as error:
+            warnings.append(f"VXG会话关闭警告：{type(error).__name__}: {error}")
+        try:
+            bridge_logger.close()
+        except Exception:
+            pass
+
+    if (
+        not rf_off
+        and bool(config["vxg"].get("emergency_reopen_for_rf_off", True))
+    ):
+        emergency_result = _emergency_reopen_vxg_rf_off(runtime, config, logger)
+        rf_off = bool(emergency_result.get("rf_off", False))
+
+    require_confirmation = bool(
+        config["vxg"].get("require_rf_off_confirmation", True)
+    )
+    result = {
+        "rf_off": rf_off,
+        "rf_off_confirmed": rf_off,
+        "require_rf_off_confirmation": require_confirmation,
+        "deleted": deleted,
+        "deleted_files": deleted_files,
+        "initial_rf_off_attempts": initial_rf_off_attempts,
+        "final_rf_off_attempts": final_rf_off_attempts,
+        "scpi_errors": scpi_errors,
+        "warnings": warnings,
+        "emergency_reopen": emergency_result,
+    }
+    logger.message(
+        "VXG清理完成："
+        f"rf_off_confirmed={rf_off}，deleted={deleted}，deleted_files={deleted_files}，"
+        f"scpi_errors={scpi_errors}，warnings={warnings}",
+        level="OK" if rf_off else "ERROR",
+    )
+    if not rf_off:
+        logger.message(
+            "未能通过SCPI确认VXG RF为OFF，请立即在VXG前面板人工关闭RF Output。",
+            level="ERROR",
+        )
+    return result
+
+def close_resource_managers(vxg_rm: Any, uts_rm: Any, logger: DebugLogger) -> dict[str, Any]:
+    """在两台仪器会话均关闭后，最后统一关闭ResourceManager。"""
+    warnings: list[str] = []
+    closed_object_ids: set[int] = set()
+    for label, manager in (("VXG", vxg_rm), ("UTS", uts_rm)):
+        if manager is None or id(manager) in closed_object_ids:
+            continue
+        closed_object_ids.add(id(manager))
+        try:
+            manager.close()
+        except Exception as error:
+            warnings.append(f"{label} ResourceManager:{type(error).__name__}:{error}")
+    logger.message(
+        f"VISA ResourceManager统一关闭完成：warnings={warnings}",
+        level="OK" if not warnings else "WARNING",
+    )
+    return {"warnings": warnings}
+
+def response_bytes(response: str | bytes | None) -> bytes:
+    if response is None:
+        return b""
+    if isinstance(response, bytes):
+        return response
+    return str(response).encode("utf-8", errors="replace")
+
+def response_sha256(response: str | bytes | None) -> str:
+    return hashlib.sha256(response_bytes(response)).hexdigest()
+
+def safe_numeric_difference(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    result: dict[str, Any] = {
+        "same_shape": bool(a.shape == b.shape),
+        "a_count": int(a.size),
+        "b_count": int(b.size),
+    }
+    if a.shape != b.shape or a.size == 0:
+        result.update({
+            "finite_overlap_count": 0,
+            "exact_equal": False,
+            "allclose": False,
+            "rms_difference": math.nan,
+            "maximum_abs_difference": math.nan,
+        })
+        return result
+    finite = np.isfinite(a) & np.isfinite(b)
+    result["finite_overlap_count"] = int(np.count_nonzero(finite))
+    result["exact_equal"] = bool(np.array_equal(a, b, equal_nan=True))
+    if not np.any(finite):
+        result.update({
+            "allclose": False,
+            "rms_difference": math.nan,
+            "maximum_abs_difference": math.nan,
+        })
+        return result
+    diff = a[finite] - b[finite]
+    result["allclose"] = bool(np.allclose(a[finite], b[finite], rtol=1.0e-9, atol=1.0e-12))
+    result["rms_difference"] = float(np.sqrt(np.mean(diff * diff)))
+    result["maximum_abs_difference"] = float(np.max(np.abs(diff)))
+    return result
+
+def analyze_waveform2(
+    response: str | bytes,
+    *,
+    analysis_config: dict[str, Any],
+    output_dir: Path,
+    expected_sample_points: int | None,
+) -> dict[str, Any]:
+    result: dict[str, Any]
+    try:
+        values = parse_ascii_values(response)
+        finite = np.isfinite(values)
+        finite_values = values[finite]
+        expected_count_matches = (
+            expected_sample_points is not None
+            and expected_sample_points > 0
+            and values.size == int(expected_sample_points)
+        )
+        minimum_points = int(analysis_config.get("waveform2_minimum_points", 1000))
+        minimum_fraction = float(analysis_config.get("waveform2_minimum_finite_fraction", 0.95))
+        maximum_abs = float(analysis_config.get("waveform2_maximum_abs_value", 1.0e12))
+        reasons: list[str] = []
+        if values.size < minimum_points:
+            reasons.append(f"WAVeform2点数过少：{values.size} < {minimum_points}")
+        finite_fraction = float(np.mean(finite)) if values.size else 0.0
+        if finite_fraction < minimum_fraction:
+            reasons.append(
+                f"WAVeform2有限值比例不足：{finite_fraction:.6f} < {minimum_fraction:.6f}"
+            )
+        peak_abs = float(np.max(np.abs(finite_values))) if finite_values.size else math.inf
+        if peak_abs > maximum_abs:
+            reasons.append(f"WAVeform2出现异常超大值：{peak_abs} > {maximum_abs}")
+        if bool(analysis_config.get("waveform2_require_expected_count", False)) and not expected_count_matches:
+            reasons.append(
+                f"WAVeform2点数与WAVeform1不一致：actual={values.size}, expected={expected_sample_points}"
+            )
+        result = {
+            "parse_ok": True,
+            "data_valid": not reasons,
+            "validation_reasons": reasons,
+            "total_values": int(values.size),
+            "expected_sample_points": expected_sample_points,
+            "expected_count_matches": bool(expected_count_matches),
+            "finite_values": int(finite_values.size),
+            "finite_fraction": finite_fraction,
+            "nan_values": int(np.count_nonzero(np.isnan(values))),
+            "positive_inf_values": int(np.count_nonzero(np.isposinf(values))),
+            "negative_inf_values": int(np.count_nonzero(np.isneginf(values))),
+            "minimum_finite": float(np.min(finite_values)) if finite_values.size else math.nan,
+            "maximum_finite": float(np.max(finite_values)) if finite_values.size else math.nan,
+            "mean_finite": float(np.mean(finite_values)) if finite_values.size else math.nan,
+            "rms_finite": float(np.sqrt(np.mean(finite_values * finite_values))) if finite_values.size else math.nan,
+            "maximum_abs_finite": peak_abs,
+            "first_values": [float(x) for x in values[:20]],
+            "last_values": [float(x) for x in values[-20:]],
+        }
+        np.savetxt(
+            output_dir / "waveform2_values.csv",
+            np.column_stack((np.arange(values.size, dtype=np.int64), values)),
+            delimiter=",",
+            header="index,value",
+            comments="",
+            fmt=["%d", "%.12e"],
+        )
+    except Exception as error:
+        result = {
+            "parse_ok": False,
+            "data_valid": False,
+            "validation_reasons": [f"{type(error).__name__}: {error}"],
+            "error": f"{type(error).__name__}: {error}",
+        }
+    save_yaml(output_dir / "waveform2_analysis.yaml", result)
+    return result
+
+def generate_reference_profiles(config: dict[str, Any], output_root: Path) -> dict[str, dict[str, Any]]:
+    from signal_processing.step8c_iq_calibration_waveform import (
+        build_step8c_ascii_iq_payload,
+        calculate_step8c_waveform_metrics,
+        generate_step8c_periodic_bandlimited_iq,
+        save_step8c_reference_files,
+    )
+    vxg = config["vxg"]
+    profiles = vxg.get("stimulus_profiles", {})
+    if not isinstance(profiles, dict) or len(profiles) < 2:
+        raise ValueError("vxg.stimulus_profiles至少需要两个参考波形")
+    result: dict[str, dict[str, Any]] = {}
+    for label, profile in profiles.items():
+        profile_dir = output_root / str(label)
+        waveform = generate_step8c_periodic_bandlimited_iq(
+            sample_rate_sps=float(vxg["sample_rate_sps"]),
+            sample_count=int(vxg["sample_count"]),
+            occupied_half_bandwidth_hz=float(profile["occupied_half_bandwidth_hz"]),
+            amplitude_peak=float(vxg["amplitude_peak"]),
+            random_seed=int(profile["random_seed"]),
+        )
+        payload = build_step8c_ascii_iq_payload(waveform, int(vxg["csv_decimal_places"]))
+        files = save_step8c_reference_files(profile_dir, waveform, save_csv=True, save_npz=True)
+        result[str(label)] = {
+            "waveform": waveform,
+            "payload": payload,
+            "metrics": calculate_step8c_waveform_metrics(waveform),
+            "files": files,
+            "profile": dict(profile),
+            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+    labels = list(result)
+    if result[labels[0]]["payload_sha256"] == result[labels[1]]["payload_sha256"]:
+        raise RuntimeError("两段参考波形payload完全相同，无法进行刷新诊断")
+    return result
+
+def make_vxg_runtime_config_for_basename(
+    config: dict[str, Any],
+    waveform_basename: str,
+):
+    local_config = copy.deepcopy(config)
+    local_config["vxg"]["waveform_basename"] = str(waveform_basename)
+    return make_vxg_runtime_config(local_config)
+
+def switch_vxg_reference_payload(
+    instrument: Any,
+    runtime: Any,
+    payload: bytes,
+    config: dict[str, Any],
+    bridge_logger: Any,
+    logger: DebugLogger,
+    label: str,
+) -> dict[str, Any]:
+    from instrument_control.keysight_m9484c_vxg_iq_waveform_control import (
+        configure_keysight_m9484c_vxg_uploaded_waveform_off,
+        upload_keysight_m9484c_vxg_ascii_waveform,
+    )
+    from instrument_control.keysight_m9484c_vxg_safe_cw_control import (
+        set_keysight_m9484c_vxg_channel_rf_output,
+    )
+    rf_off, rf_attempts = _force_vxg_rf_off(instrument, runtime, config)
+    if not rf_off:
+        raise RuntimeError(f"切换参考波形{label}前未能确认VXG RF为OFF")
+    prefix = runtime.group_signal_prefix
+    for command in (
+        f"{prefix} OFF",
+        f":SOURce:RF{runtime.rf_channel}:OUTPut:MODulation OFF",
+        f":SOURce:RF{runtime.rf_channel}:DM:STATe OFF",
+    ):
+        instrument.write(command)
+    upload_info = upload_keysight_m9484c_vxg_ascii_waveform(
+        instrument, runtime, payload, bridge_logger
+    )
+    selection_info = configure_keysight_m9484c_vxg_uploaded_waveform_off(
+        instrument, runtime, bridge_logger
+    )
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:FREQuency:MODE CW")
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:POWer:MODE FIXed")
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:FREQuency {runtime.center_frequency_hz:.12g}")
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:POWer {runtime.output_power_dbm:.12g}")
+    instrument.write(f"{prefix}:MODE WAVeform")
+    instrument.write(f'{prefix}:WAVeform "{runtime.instrument_file_spec}"')
+    instrument.write(f"{prefix}:WAVeform:SCLock:RATE {runtime.sample_rate_sps:.12g}")
+    instrument.write(f"{prefix}:TRIGger:TYPE CONTinuous")
+    instrument.write(f"{prefix}:TRIGger:TYPE:CONTinuous FREE")
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:OUTPut:MODulation ON")
+    instrument.write(f":SOURce:RF{runtime.rf_channel}:DM:STATe ON")
+    instrument.write(f"{prefix} ON")
+    if str(instrument.query("*OPC?")).strip() != "1":
+        raise RuntimeError(f"切换参考波形{label}后*OPC?异常")
+    set_keysight_m9484c_vxg_channel_rf_output(
+        instrument, runtime.rf_channel, True, bridge_logger
+    )
+    logger.message(
+        f"VXG已切换并开启参考波形{label}：P={runtime.output_power_dbm:.3f} dBm",
+        level="OK",
+    )
+    return {
+        "label": label,
+        "rf_off_before_switch": rf_off,
+        "rf_off_attempts": rf_attempts,
+        "upload": upload_info,
+        "selection": selection_info,
+    }
+
+def validate_config(config: dict[str, Any]) -> str:
+    mode = str(config["execution"]["mode"]).strip()
+    allowed_modes = {"offline_self_test", "hardware_dual_path_final"}
+    if mode not in allowed_modes:
+        raise ValueError(f"execution.mode只能是{sorted(allowed_modes)}")
+    if str(config.get("debug_version", "")) != "1.5":
+        raise ValueError("当前Python脚本要求debug_version=1.5")
+    if not bool(config.get("uts", {}).get("strict_query_only", False)):
+        raise ValueError("V1.5要求uts.strict_query_only=true")
+
+    def ensure_queries(items: list[dict[str, Any]], label: str) -> None:
+        if not items:
+            raise ValueError(f"{label}不能为空")
+        for item in items:
+            command = str(item.get("command", "")).strip()
+            if not command.endswith("?") or ";" in command:
+                raise ValueError(f"{label}只允许单条SCPI查询：{command}")
+
+    ensure_queries(list(config["uts"].get("state_queries", [])), "uts.state_queries")
+    for section in ("spectrum", "waveform"):
+        ensure_queries(list(config[section].get("fetch_queries", [])), f"{section}.fetch_queries")
+        ensure_queries(list(config[section].get("read_queries", [])), f"{section}.read_queries")
+        if int(config[section]["fetch_repeat_count"]) < 2:
+            raise ValueError(f"{section}.fetch_repeat_count至少为2")
+
+    spectrum_fetch = {str(x["name"]) for x in config["spectrum"]["fetch_queries"]}
+    if spectrum_fetch != {"fetch_spectrum1", "fetch_spectrum0", "fetch_spectrum3"}:
+        raise ValueError("spectrum.fetch_queries必须包含fetch_spectrum1/0/3")
+    waveform_fetch = {str(x["name"]) for x in config["waveform"]["fetch_queries"]}
+    if waveform_fetch != {"fetch_waveform1", "fetch_waveform2", "fetch_waveform0"}:
+        raise ValueError("waveform.fetch_queries必须包含fetch_waveform1/2/0")
+
+    profiles = config["vxg"].get("stimulus_profiles", {})
+    if not isinstance(profiles, dict) or list(profiles) != ["A", "B"]:
+        raise ValueError("vxg.stimulus_profiles必须按顺序包含A和B")
+    a = profiles["A"]; b = profiles["B"]
+    if (int(a["random_seed"]), float(a["occupied_half_bandwidth_hz"])) == (int(b["random_seed"]), float(b["occupied_half_bandwidth_hz"])):
+        raise ValueError("参考波形A和B不能相同")
+    vxg = config["vxg"]
+    if float(vxg["output_power_dbm"]) > float(vxg["hard_limit_dbm"]):
+        raise ValueError("VXG输出功率超过YAML硬限制")
+    if int(vxg["sample_count"]) < 1024 or int(vxg["sample_count"]) % 8:
+        raise ValueError("VXG波形点数至少1024且必须为8的整数倍")
+
+    safety_names = (
+        "allow_nonvolatile_upload", "enable_vxg_rf", "physical_connection_confirmed",
+        "splitter_outputs_terminated_confirmed", "power_amplifier_disconnected_confirmed",
+        "uts_network_checked", "manual_local_iq_setup_confirmed",
+        "manual_escape_after_run_confirmed",
+    )
+    flags = [bool(config["safety"].get(name)) for name in safety_names]
+    if mode == "offline_self_test":
+        if any(flags):
+            raise ValueError("offline_self_test模式下八项安全确认必须全部为false")
+        return "safe_default"
+    if not all(flags):
+        missing = [name for name, value in zip(safety_names, flags) if not value]
+        raise ValueError(f"hardware_dual_path_final模式下八项安全确认必须全部为true：{missing}")
+    return "confirmed_low_power"
+
+def _read_operator_key(prompt: str, allowed: set[str], timeout_s: float, logger: DebugLogger) -> str:
+    allowed_upper = {item.upper() for item in allowed}
+    logger.message(prompt, level="WARNING")
+    logger.message(
+        f"请在{timeout_s:.0f}秒内按下{'/'.join(sorted(allowed_upper))}中的一个键；超时按U处理。",
+        level="WARNING",
+    )
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    if os.name == "nt":
+        import msvcrt
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                key = msvcrt.getwch().upper()
+                if key in allowed_upper:
+                    print(key)
+                    logger.message(f"操作员输入：{key}", level="OK")
+                    return key
+            time.sleep(0.05)
+    else:
+        import select
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if readable:
+                text = sys.stdin.readline().strip().upper()
+                key = text[:1] if text else ""
+                if key in allowed_upper:
+                    logger.message(f"操作员输入：{key}", level="OK")
+                    return key
+    logger.message("操作员输入超时，记录为U（无法确认）。", level="WARNING")
+    return "U"
+
+
+def open_uts_query_only(config: dict[str, Any], logger: DebugLogger):
+    from common.visa_utils import open_visa_resource
+    uts = config["uts"]
+    rm, inst = open_visa_resource(
+        str(uts["resource"]), str(uts["visa_backend"]), int(uts["timeout_ms"])
+    )
+    idn = str(inst.query("*IDN?")).strip()
+    verify_idn(idn, str(uts["expected_model"]), str(uts["expected_serial_number"]), "UTS3036A")
+    logger.message(f"UTS3036A只读会话连接成功：{idn}", level="OK")
+    return rm, inst, idn
+
+
+def close_uts_query_only(instrument: Any, logger: DebugLogger, label: str) -> list[str]:
+    warnings: list[str] = []
+    if instrument is not None:
+        try:
+            instrument.close()
+        except Exception as error:
+            warnings.append(f"close:{type(error).__name__}:{error}")
+    logger.message(
+        f"UTS只读会话{label}已关闭；未发送任何恢复、切换或停止命令。warnings={warnings}",
+        level="OK" if not warnings else "WARNING",
+    )
+    return warnings
+
+
+def query_uts_readonly(
+    instrument: Any,
+    *,
+    command: str,
+    name: str,
+    timeout_ms: int,
+    required: bool,
+    output_dir: Path,
+    logger: DebugLogger,
+    stage: str,
+) -> dict[str, Any]:
+    command = str(command).strip()
+    if not command.endswith("?") or ";" in command:
+        raise DebugError(f"V1.5拒绝非只读UTS命令：{command}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "name": name, "command": command, "required": required,
+        "timeout_ms": int(timeout_ms), "ok": False,
+    }
+    start = time.perf_counter()
+    try:
+        with temporary_timeout(instrument, int(timeout_ms)):
+            response = str(instrument.query(command))
+        raw_path = output_dir / f"{name}_raw.txt"
+        raw_path.write_text(response, encoding="utf-8")
+        result.update({
+            "ok": True,
+            "response": response,
+            "response_length": len(response),
+            "sha256": response_sha256(response),
+            "raw_file": str(raw_path),
+            "response_preview": response_preview(response),
+        })
+    except Exception as error:
+        result["error"] = f"{type(error).__name__}: {error}"
+    result["duration_s"] = float(time.perf_counter() - start)
+    logger.step({
+        "timestamp": now_text(),
+        "level": "OK" if result["ok"] else "ERROR",
+        "strategy": stage,
+        "name": name,
+        "operation": "query_text",
+        "command": command,
+        "required": required,
+        "timeout_ms": int(timeout_ms),
+        "duration_s": f"{result['duration_s']:.6f}",
+        "ok": result["ok"],
+        "response_length": result.get("response_length", 0),
+        "response_preview": result.get("response_preview", ""),
+        "raw_file": result.get("raw_file", ""),
+        "scpi_errors": "",
+        "exception": result.get("error", ""),
+    })
+    if required and not result["ok"]:
+        raise StrategyError(f"必要只读查询失败：{stage}/{name}：{result.get('error')}")
+    return result
+
+
+def probe_local_iq_state(
+    instrument: Any,
+    config: dict[str, Any],
+    output_dir: Path,
+    logger: DebugLogger,
+    label: str,
+) -> dict[str, Any]:
+    results: dict[str, Any] = {}
+    for item in config["uts"]["state_queries"]:
+        result = query_uts_readonly(
+            instrument,
+            command=str(item["command"]), name=str(item["name"]),
+            timeout_ms=int(item.get("timeout_ms", config["uts"]["control_timeout_ms"])),
+            required=bool(item.get("required", False)), output_dir=output_dir,
+            logger=logger, stage=f"state_probe_{label}",
+        )
+        results[str(item["name"])] = result
+    module = str(results.get("current_module", {}).get("response", "")).strip().upper()
+    configuration = str(results.get("current_configuration", {}).get("response", "")).strip().upper()
+    summary = {
+        "label": label,
+        "queries": results,
+        "module": module,
+        "configuration": configuration,
+        "module_is_iq": "IQ" in module,
+        "strict_query_only": True,
+    }
+    save_yaml(output_dir / "state_probe_summary.yaml", summary)
+    return summary
+
+def _analyze_bundle_responses(
+    responses: dict[str, Any],
+    config: dict[str, Any],
+    output_dir: Path,
+) -> dict[str, Any]:
+    info_response = responses.get("fetch_waveform1", {}).get("response")
+    envelope_response = responses.get("fetch_waveform2", {}).get("response")
+    iq_response = responses.get("fetch_waveform0", {}).get("response")
+    if info_response is None or iq_response is None:
+        result = {
+            "success": False,
+            "validation_reasons": ["WAVeform1或WAVeform0没有返回响应"],
+            "fetch_waveform0_valid": False,
+            "fetch_waveform2_valid": False,
+        }
+        save_yaml(output_dir / "capture_summary.yaml", result)
+        return result
+    frame = analyze_capture_frame(
+        info_response,
+        iq_response,
+        analysis_config=config["analysis"],
+        attempt_dir=output_dir,
+    )
+    expected_points = frame.get("waveform1", {}).get("sample_points_integer")
+    if envelope_response is not None:
+        waveform2 = analyze_waveform2(
+            envelope_response,
+            analysis_config=config["analysis"],
+            output_dir=output_dir,
+            expected_sample_points=int(expected_points) if expected_points is not None else None,
+        )
+    else:
+        waveform2 = {
+            "parse_ok": False, "data_valid": False,
+            "validation_reasons": ["WAVeform2没有返回响应"],
+        }
+        save_yaml(output_dir / "waveform2_analysis.yaml", waveform2)
+    result = {
+        "success": bool(frame.get("success", False)),
+        "frame": frame,
+        "waveform2": waveform2,
+        "fetch_waveform0_valid": bool(frame.get("success", False)),
+        "fetch_waveform2_valid": bool(waveform2.get("data_valid", False)),
+        "raw": {
+            key: {
+                "length": int(value.get("response_length", 0)),
+                "sha256": str(value.get("sha256", "")),
+                "file": str(value.get("raw_file", "")),
+            }
+            for key, value in responses.items()
+        },
+    }
+    save_yaml(output_dir / "capture_summary.yaml", result)
+    return result
+
+
+def capture_fetch_readonly_once(
+    instrument: Any,
+    config: dict[str, Any],
+    output_dir: Path,
+    logger: DebugLogger,
+    label: str,
+    repeat_index: int,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    responses: dict[str, Any] = {}
+    for item in config["uts"]["fetch_queries"]:
+        result = query_uts_readonly(
+            instrument,
+            command=str(item["command"]),
+            name=str(item["name"]),
+            timeout_ms=int(item.get("timeout_ms", config["uts"]["acquisition_timeout_ms"])),
+            required=bool(item.get("required", False)),
+            output_dir=output_dir,
+            logger=logger,
+            stage=f"fetch_{label}_repeat_{repeat_index:02d}",
+        )
+        responses[str(item["name"])] = result
+    return _analyze_bundle_responses(responses, config, output_dir)
+
+
+def capture_fetch_repeats(
+    instrument: Any,
+    config: dict[str, Any],
+    output_root: Path,
+    logger: DebugLogger,
+    label: str,
+) -> dict[str, Any]:
+    repeat_count = int(config["uts"]["fetch_repeat_count"])
+    delay_s = float(config["uts"].get("fetch_repeat_delay_s", 0.5))
+    repeats: list[dict[str, Any]] = []
+    for index in range(1, repeat_count + 1):
+        logger.message(f"开始参考波形{label}的只读FETCh第{index}/{repeat_count}次。")
+        repeats.append(capture_fetch_readonly_once(
+            instrument, config, output_root / f"repeat_{index:02d}", logger, label, index
+        ))
+        if index < repeat_count:
+            time.sleep(max(0.0, delay_s))
+    summary = {
+        "label": label,
+        "repeat_count": repeat_count,
+        "valid_repeat_count": int(sum(bool(item.get("fetch_waveform0_valid")) for item in repeats)),
+        "repeats": repeats,
+    }
+    save_yaml(output_root / "fetch_repeats_summary.yaml", summary)
+    return summary
+
+
+def read_worker_main() -> int:
+    request_path = Path(os.environ["UTS_IQ_READ_WORKER_REQUEST"])
+    request = yaml.safe_load(request_path.read_text(encoding="utf-8"))
+    output_dir = Path(request["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Any] = {
+        "status": "running",
+        "query_name": request["query_name"],
+        "query_command": request["query_command"],
+        "strict_query_only": True,
+    }
+    rm = instrument = None
+    try:
+        command = str(request["query_command"]).strip()
+        if not command.endswith("?") or ";" in command:
+            raise ValueError(f"READ子进程拒绝非只读命令：{command}")
+        from common.visa_utils import open_visa_resource
+        rm, instrument = open_visa_resource(
+            str(request["resource"]), str(request["visa_backend"]), int(request["visa_timeout_ms"])
+        )
+        idn = str(instrument.query("*IDN?")).strip()
+        verify_idn(idn, str(request["expected_model"]), str(request["expected_serial_number"]), "UTS READ worker")
+        result["idn"] = idn
+        start = time.perf_counter()
+        with temporary_timeout(instrument, int(request["query_timeout_ms"])):
+            response = str(instrument.query(command))
+        raw_path = output_dir / "raw_response.txt"
+        raw_path.write_text(response, encoding="utf-8")
+        result.update({
+            "status": "success",
+            "duration_s": float(time.perf_counter() - start),
+            "response_length": len(response),
+            "sha256": response_sha256(response),
+            "raw_file": str(raw_path),
+            "response_preview": response_preview(response),
+        })
+    except Exception as error:
+        result.update({
+            "status": "error",
+            "error": f"{type(error).__name__}: {error}",
+            "traceback": traceback.format_exc(),
+        })
+    finally:
+        # V1.5严格禁止在READ子进程结束时向UTS发送任何写命令。
+        if instrument is not None:
+            try:
+                instrument.close()
+            except Exception:
+                pass
+        if rm is not None:
+            try:
+                rm.close()
+            except Exception:
+                pass
+        save_yaml(output_dir / "worker_result.yaml", result)
+    return 0 if result.get("status") == "success" else 3
+
+
+def run_read_probe_for_stimulus(
+    config: dict[str, Any],
+    output_root: Path,
+    logger: DebugLogger,
+    expected_sample_points: int | None,
+    sample_rate_sps: float | None,
+    label: str,
+) -> dict[str, Any]:
+    output_root.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = {}
+    for item in config["read_probe"]["queries"]:
+        name = str(item["name"])
+        query_dir = output_root / name
+        query_dir.mkdir(parents=True, exist_ok=True)
+        request = {
+            "resource": config["uts"]["resource"],
+            "visa_backend": config["uts"]["visa_backend"],
+            "expected_model": config["uts"]["expected_model"],
+            "expected_serial_number": config["uts"]["expected_serial_number"],
+            "visa_timeout_ms": int(config["read_probe"]["visa_timeout_ms"]),
+            "query_timeout_ms": int(item.get("query_timeout_ms", config["read_probe"]["query_timeout_ms"])),
+            "query_name": name,
+            "query_command": str(item["command"]),
+            "output_dir": str(query_dir),
+        }
+        request_path = query_dir / "worker_request.yaml"
+        save_yaml(request_path, request)
+        env = os.environ.copy()
+        env["UTS_IQ_READ_WORKER"] = "1"
+        env["UTS_IQ_READ_WORKER_REQUEST"] = str(request_path)
+        hard_timeout_s = float(item.get("hard_timeout_s", config["read_probe"]["hard_timeout_s"]))
+        logger.message(
+            f"启动参考波形{label}的READ只读子进程{name}：{item['command']}，hard_timeout={hard_timeout_s}s"
+        )
+        status: dict[str, Any] = {"name": name, "command": item["command"]}
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve())],
+                env=env,
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=hard_timeout_s,
+                check=False,
+            )
+            (query_dir / "worker_stdout.txt").write_text(completed.stdout or "", encoding="utf-8")
+            (query_dir / "worker_stderr.txt").write_text(completed.stderr or "", encoding="utf-8")
+            status["process_returncode"] = int(completed.returncode)
+            result_path = query_dir / "worker_result.yaml"
+            if result_path.exists():
+                status.update(yaml.safe_load(result_path.read_text(encoding="utf-8")) or {})
+            else:
+                status.update({"status": "worker_result_missing"})
+        except subprocess.TimeoutExpired as error:
+            status.update({
+                "status": "hard_timeout",
+                "error": f"READ子进程超过硬超时{hard_timeout_s}s，已终止",
+            })
+            stdout = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+            stderr = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+            (query_dir / "worker_stdout.txt").write_text(stdout, encoding="utf-8")
+            (query_dir / "worker_stderr.txt").write_text(stderr, encoding="utf-8")
+
+        raw_path = query_dir / "raw_response.txt"
+        if status.get("status") == "success" and raw_path.exists():
+            raw = raw_path.read_text(encoding="utf-8")
+            try:
+                if name == "read_waveform1":
+                    status["analysis"] = parse_waveform1(raw, query_dir, config["analysis"])
+                elif name == "read_waveform2":
+                    status["analysis"] = analyze_waveform2(
+                        raw,
+                        analysis_config=config["analysis"],
+                        output_dir=query_dir,
+                        expected_sample_points=expected_sample_points,
+                    )
+                elif name.startswith("read_waveform0"):
+                    analysis0, iq = analyze_waveform0(
+                        raw,
+                        analysis_config=config["analysis"],
+                        attempt_dir=query_dir,
+                        expected_sample_points=expected_sample_points,
+                    )
+                    status["analysis"] = analysis0
+                    status["valid_iq"] = bool(analysis0.get("data_valid", False))
+                    if status["valid_iq"]:
+                        status["valid_iq_files"] = save_valid_complex_iq(
+                            query_dir,
+                            iq,
+                            waveform1={"sample_rate_sps": sample_rate_sps if sample_rate_sps is not None else math.nan},
+                        )
+            except Exception as error:
+                status["analysis_error"] = f"{type(error).__name__}: {error}"
+        results[name] = status
+        save_yaml(query_dir / "parent_probe_summary.yaml", status)
+        logger.message(
+            f"参考波形{label}的READ子进程{name}结束：status={status.get('status')}，valid_iq={status.get('valid_iq', '')}",
+            level="OK" if status.get("status") == "success" else "WARNING",
+        )
+    summary = {"label": label, "queries": results, "strict_query_only": True}
+    save_yaml(output_root / "read_probe_summary.yaml", summary)
+    return summary
+
+
+def load_iq_from_valid_files(files: dict[str, Any]) -> tuple[np.ndarray | None, float | None]:
+    npz_path = str(files.get("npz", "")) if isinstance(files, dict) else ""
+    if not npz_path or not Path(npz_path).exists():
+        return None, None
+    data = np.load(npz_path)
+    iq = np.asarray(data["complex_iq"], dtype=np.complex128)
+    sample_rate = float(data["sample_rate_sps"]) if "sample_rate_sps" in data else math.nan
+    return iq, sample_rate
+
+
+def spectral_metrics(iq: np.ndarray, sample_rate_sps: float, config: dict[str, Any]) -> dict[str, Any]:
+    iq = np.asarray(iq, dtype=np.complex128)
+    if iq.size < 16 or not np.isfinite(sample_rate_sps) or sample_rate_sps <= 0:
+        return {"valid": False, "reason": "I/Q点数或采样率无效"}
+    nfft = max(int(config["analysis"].get("spectral_fft_points", 4096)), int(2 ** math.ceil(math.log2(iq.size))))
+    centered = iq - np.mean(iq)
+    window = np.hanning(iq.size)
+    spectrum = np.fft.fftshift(np.fft.fft(centered * window, n=nfft))
+    power = np.abs(spectrum) ** 2
+    total = float(np.sum(power))
+    if not np.isfinite(total) or total <= 0:
+        return {"valid": False, "reason": "频谱总功率无效"}
+    power /= total
+    frequency = np.fft.fftshift(np.fft.fftfreq(nfft, d=1.0 / sample_rate_sps))
+    centroid = float(np.sum(frequency * power))
+    rms_bw = float(np.sqrt(np.sum(((frequency - centroid) ** 2) * power)))
+    fraction = float(config["analysis"].get("occupied_power_fraction", 0.99))
+    cdf = np.cumsum(power)
+    lower = float(np.interp((1.0 - fraction) / 2.0, cdf, frequency))
+    upper = float(np.interp(1.0 - (1.0 - fraction) / 2.0, cdf, frequency))
+    normalized = power / max(float(np.linalg.norm(power)), 1e-300)
+    return {
+        "valid": True,
+        "nfft": int(nfft),
+        "sample_rate_sps": float(sample_rate_sps),
+        "spectral_centroid_hz": centroid,
+        "rms_bandwidth_hz": rms_bw,
+        "occupied_bandwidth_hz": upper - lower,
+        "occupied_lower_hz": lower,
+        "occupied_upper_hz": upper,
+        "normalized_power_spectrum": normalized,
+    }
+
+
+def summarize_spectral_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in metrics.items() if key != "normalized_power_spectrum"}
+
+
+def _extract_fetch_valid_records(fetch_summary: dict[str, Any], config: dict[str, Any]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for item in fetch_summary.get("repeats", []):
+        if not bool(item.get("fetch_waveform0_valid")):
+            continue
+        frame = item.get("frame", {})
+        files = frame.get("valid_iq_files", {})
+        iq, fs = load_iq_from_valid_files(files)
+        if iq is None or fs is None:
+            continue
+        records.append({
+            "source": "FETCH",
+            "iq": iq,
+            "sample_rate_sps": fs,
+            "sample_points": int(iq.size),
+            "rms": float(np.sqrt(np.mean(np.abs(iq) ** 2))),
+            "spectral": spectral_metrics(iq, fs, config),
+            "raw_sha256": item.get("raw", {}).get("fetch_waveform0", {}).get("sha256", ""),
+        })
+    return records
+
+
+def _extract_read_valid_records(read_summary: dict[str, Any], config: dict[str, Any], fallback_fs: float | None) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for name in ("read_waveform0_repeat1", "read_waveform0_repeat2"):
+        item = read_summary.get("queries", {}).get(name, {})
+        if not bool(item.get("valid_iq")):
+            continue
+        iq, fs = load_iq_from_valid_files(item.get("valid_iq_files", {}))
+        if iq is None:
+            continue
+        if fs is None or not np.isfinite(fs):
+            fs = fallback_fs
+        if fs is None or not np.isfinite(fs):
+            continue
+        records.append({
+            "source": "READ",
+            "iq": iq,
+            "sample_rate_sps": float(fs),
+            "sample_points": int(iq.size),
+            "rms": float(np.sqrt(np.mean(np.abs(iq) ** 2))),
+            "spectral": spectral_metrics(iq, float(fs), config),
+            "raw_sha256": str(item.get("sha256", "")),
+        })
+    return records
+
+
+def assess_repeat_stability(records: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
+    if len(records) < 2:
+        return {"stable": False, "reason": f"有效重复帧不足：{len(records)} < 2"}
+    a, b = records[0], records[1]
+    rms_scale = max(abs(float(a["rms"])), abs(float(b["rms"])), 1e-300)
+    rms_relative_difference = abs(float(a["rms"]) - float(b["rms"])) / rms_scale
+    fs_scale = max(abs(float(a["sample_rate_sps"])), abs(float(b["sample_rate_sps"])), 1e-300)
+    fs_relative_difference = abs(float(a["sample_rate_sps"]) - float(b["sample_rate_sps"])) / fs_scale
+    points_match = int(a["sample_points"]) == int(b["sample_points"])
+    stable = bool(
+        rms_relative_difference <= float(config["analysis"]["repeat_rms_relative_tolerance"])
+        and fs_relative_difference <= float(config["analysis"]["repeat_sample_rate_relative_tolerance"])
+        and (points_match or not bool(config["analysis"]["repeat_point_count_must_match"]))
+    )
+    return {
+        "stable": stable,
+        "source": a["source"],
+        "rms_relative_difference": float(rms_relative_difference),
+        "sample_rate_relative_difference": float(fs_relative_difference),
+        "point_count_matches": bool(points_match),
+        "record_count": len(records),
+    }
+
+
+def assess_ab_difference(record_a: dict[str, Any] | None, record_b: dict[str, Any] | None, config: dict[str, Any]) -> dict[str, Any]:
+    if record_a is None or record_b is None:
+        return {"distinguishable": False, "reason": "A或B缺少有效复数I/Q"}
+    spec_a = record_a.get("spectral", {})
+    spec_b = record_b.get("spectral", {})
+    if not spec_a.get("valid") or not spec_b.get("valid"):
+        return {"distinguishable": False, "reason": "A或B频谱指标无效"}
+    bw_a = float(spec_a["rms_bandwidth_hz"])
+    bw_b = float(spec_b["rms_bandwidth_hz"])
+    bw_relative_difference = abs(bw_a - bw_b) / max(abs(bw_a), abs(bw_b), 1e-300)
+    pa = np.asarray(spec_a["normalized_power_spectrum"], dtype=float)
+    pb = np.asarray(spec_b["normalized_power_spectrum"], dtype=float)
+    size = min(pa.size, pb.size)
+    spectral_correlation = float(np.dot(pa[:size], pb[:size])) if size else math.nan
+    raw_different = str(record_a.get("raw_sha256", "")) != str(record_b.get("raw_sha256", ""))
+    bw_ok = bw_relative_difference >= float(config["analysis"]["ab_minimum_rms_bandwidth_relative_difference"])
+    corr_ok = np.isfinite(spectral_correlation) and spectral_correlation <= float(config["analysis"]["ab_maximum_normalized_spectral_correlation"])
+    raw_ok = raw_different or not bool(config["analysis"].get("ab_require_raw_difference", True))
+    distinguishable = bool(raw_ok and (bw_ok or corr_ok))
+    return {
+        "distinguishable": distinguishable,
+        "raw_sha256_different": raw_different,
+        "rms_bandwidth_A_hz": bw_a,
+        "rms_bandwidth_B_hz": bw_b,
+        "rms_bandwidth_relative_difference": float(bw_relative_difference),
+        "normalized_spectral_correlation": spectral_correlation,
+        "bandwidth_difference_pass": bool(bw_ok),
+        "spectral_correlation_pass": bool(corr_ok),
+    }
+
+
+def choose_source_records(fetch_records: list[dict[str, Any]], read_records: list[dict[str, Any]], config: dict[str, Any]) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    fetch_stability = assess_repeat_stability(fetch_records, config)
+    read_stability = assess_repeat_stability(read_records, config)
+    if fetch_stability.get("stable"):
+        return "FETCH", fetch_records, {"FETCH": fetch_stability, "READ": read_stability}
+    if read_stability.get("stable"):
+        return "READ", read_records, {"FETCH": fetch_stability, "READ": read_stability}
+    if len(fetch_records) >= len(read_records):
+        return "FETCH", fetch_records, {"FETCH": fetch_stability, "READ": read_stability}
+    return "READ", read_records, {"FETCH": fetch_stability, "READ": read_stability}
+
+
+def build_final_decision(
+    *,
+    local_key: str,
+    visual_b_key: str,
+    state_a: dict[str, Any],
+    state_b: dict[str, Any],
+    fetch_a: dict[str, Any],
+    fetch_b: dict[str, Any],
+    read_a: dict[str, Any],
+    read_b: dict[str, Any],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    fetch_records_a = _extract_fetch_valid_records(fetch_a, config)
+    fetch_records_b = _extract_fetch_valid_records(fetch_b, config)
+    fs_a = fetch_records_a[0]["sample_rate_sps"] if fetch_records_a else None
+    fs_b = fetch_records_b[0]["sample_rate_sps"] if fetch_records_b else None
+    read_records_a = _extract_read_valid_records(read_a, config, fs_a)
+    read_records_b = _extract_read_valid_records(read_b, config, fs_b)
+
+    source_a, records_a, stability_a_all = choose_source_records(fetch_records_a, read_records_a, config)
+    source_b, records_b, stability_b_all = choose_source_records(fetch_records_b, read_records_b, config)
+    stable_a = bool(stability_a_all[source_a].get("stable"))
+    stable_b = bool(stability_b_all[source_b].get("stable"))
+    record_a = records_a[0] if records_a else None
+    record_b = records_b[0] if records_b else None
+    ab = assess_ab_difference(record_a, record_b, config)
+
+    local_confirmed = local_key == "Y"
+    state_preserved = bool(
+        state_a.get("module_is_iq") and state_a.get("configuration_is_waveform")
+        and state_b.get("module_is_iq") and state_b.get("configuration_is_waveform")
+    )
+    visual_requirement = bool(config["operator_gate"].get("require_visual_change_for_final_success", False))
+    visual_ok = visual_b_key == "Y" if visual_requirement else True
+    success = bool(
+        local_confirmed and state_preserved and stable_a and stable_b
+        and ab.get("distinguishable") and visual_ok
+    )
+
+    if success:
+        decision = "KEEP_UTS3036A_REMOTE_IQ"
+        conclusion = "本地建立的IQ Waveform状态可以被远程只读方式稳定导出，且A/B输入可区分。"
+    elif not local_confirmed:
+        decision = "SWITCH_TO_UPO2104HD"
+        conclusion = "UTS前面板本地IQ Waveform状态未能确认正常，停止UTS复数I/Q路线。"
+    elif not state_preserved:
+        decision = "SWITCH_TO_UPO2104HD"
+        conclusion = "连接只读会话后未能确认仍处于IQ/Waveform状态，继续远程调试收益过低。"
+    elif not stable_a or not stable_b:
+        decision = "SWITCH_TO_UPO2104HD"
+        conclusion = "远程只读复数I/Q无法在同一输入下连续两次稳定获取，停止UTS复数I/Q路线。"
+    else:
+        decision = "SWITCH_TO_UPO2104HD"
+        conclusion = "远程数据未能可靠区分A/B两种已知输入，不能用于DPD训练。"
+
+    def serializable_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = []
+        for item in records:
+            result.append({
+                "source": item["source"],
+                "sample_rate_sps": item["sample_rate_sps"],
+                "sample_points": item["sample_points"],
+                "rms": item["rms"],
+                "raw_sha256": item["raw_sha256"],
+                "spectral": summarize_spectral_metrics(item["spectral"]),
+            })
+        return result
+
+    return {
+        "diagnostic_version": "1.4",
+        "operator_local_state_key": local_key,
+        "operator_visual_B_key": visual_b_key,
+        "local_state_confirmed_normal": local_confirmed,
+        "state_preserved_as_iq_waveform": state_preserved,
+        "selected_source_A": source_a,
+        "selected_source_B": source_b,
+        "repeat_stable_A": stable_a,
+        "repeat_stable_B": stable_b,
+        "stability_A": stability_a_all,
+        "stability_B": stability_b_all,
+        "AB_difference": ab,
+        "fetch_valid_count_A": len(fetch_records_a),
+        "fetch_valid_count_B": len(fetch_records_b),
+        "read_valid_count_A": len(read_records_a),
+        "read_valid_count_B": len(read_records_b),
+        "records_A": serializable_records(records_a),
+        "records_B": serializable_records(records_b),
+        "final_uts_remote_iq_success": success,
+        "decision": decision,
+        "recommended_next_step": (
+            "将成功只读路径固化到正式Step8C，并进行三次完整复测"
+            if success else
+            "停止UTS远程复数I/Q调试，启动M9484C VXG＋UPO2104HD单通道长记录RF采集与数字下变频"
+        ),
+        "conclusion": conclusion,
+    }
+
+
+def run_offline_self_test(config: dict[str, Any], run_dir: Path, logger: DebugLogger) -> dict[str, Any]:
+    logger.message("开始V1.5 offline_self_test；不会连接仪器、不会上传波形、不会开启RF。")
+    n = 2048
+    dt = 1.0 / 2.0e6
+    t = np.arange(n) * dt
+    iq_a = 0.2*np.exp(1j*2*np.pi*220e3*t) + 0.08*np.exp(-1j*2*np.pi*90e3*t)
+    iq_b = 0.2*np.exp(1j*2*np.pi*70e3*t) + 0.04*np.exp(-1j*2*np.pi*30e3*t)
+    spectrum1 = ",".join(str(x) for x in [-25.0, 13560000.0, 1001, 13060000.0, 1000.0, n, 0.0, dt, 1, n*dt, 1])
+    iq_text_a = ",".join(f"{v:.12e}" for pair in zip(iq_a.real, iq_a.imag) for v in pair)
+    iq_text_b = ",".join(f"{v:.12e}" for pair in zip(iq_b.real, iq_b.imag) for v in pair)
+    responses_a = {
+        "fetch_spectrum1": {"response": spectrum1, "sha256": response_sha256(spectrum1)},
+        "fetch_spectrum0": {"response": iq_text_a, "sha256": response_sha256(iq_text_a)},
+        "fetch_spectrum3": {"response": iq_text_a, "sha256": response_sha256(iq_text_a)},
+    }
+    responses_b = {
+        "fetch_spectrum1": {"response": spectrum1, "sha256": response_sha256(spectrum1)},
+        "fetch_spectrum0": {"response": iq_text_b, "sha256": response_sha256(iq_text_b)},
+        "fetch_spectrum3": {"response": iq_text_b, "sha256": response_sha256(iq_text_b)},
+    }
+    cap_a1 = analyze_spectrum_bundle(responses_a, config, run_dir / "selftest_A1")
+    cap_a2 = analyze_spectrum_bundle(responses_a, config, run_dir / "selftest_A2")
+    cap_b1 = analyze_spectrum_bundle(responses_b, config, run_dir / "selftest_B1")
+    cap_b2 = analyze_spectrum_bundle(responses_b, config, run_dir / "selftest_B2")
+    fetch_a = {"repeats": [cap_a1, cap_a2]}; fetch_b = {"repeats": [cap_b1, cap_b2]}
+    empty_read = {"queries": {}}
+    state = {"configuration": "SPECTRUM"}
+    path = evaluate_mode_path("spectrum", fetch_a, empty_read, fetch_b, empty_read, state, state, config)
+    bad = iq_text_a.replace(f"{iq_a.real[0]:.12e}", "-Inf", 1)
+    bad_response = dict(responses_a); bad_response["fetch_spectrum0"] = {"response": bad, "sha256": response_sha256(bad)}
+    bad_cap = analyze_spectrum_bundle(bad_response, config, run_dir / "selftest_bad")
+    success = bool(path.get("success") and not bad_cap.get("sources", {}).get("fetch_spectrum0", {}).get("valid_iq"))
+    summary = {
+        "mode": "offline_self_test",
+        "spectrum_valid_A": bool(cap_a1.get("success")),
+        "spectrum_valid_B": bool(cap_b1.get("success")),
+        "repeat_and_AB_evaluation_passed": bool(path.get("success")),
+        "nonfinite_frame_rejected": not bool(bad_cap.get("sources", {}).get("fetch_spectrum0", {}).get("valid_iq")),
+        "success": success,
+    }
+    save_yaml(run_dir / "offline_self_test_summary.yaml", summary)
+    logger.message(f"offline_self_test结果：{summary}", level="OK" if success else "ERROR")
+    return summary
+
+def run_hardware(config: dict[str, Any], run_dir: Path, logger: DebugLogger) -> dict[str, Any]:
+    profiles = generate_reference_profiles(config, run_dir / "reference")
+    metadata: dict[str, Any] = {
+        "mode": "hardware_dual_path_final",
+        "diagnostic_version": "1.5",
+        "config": config,
+        "status": "running",
+        "diagnostic_completed": False,
+        "strict_uts_query_only": True,
+    }
+    save_yaml(run_dir / "metadata_initial.yaml", metadata)
+    vxg_rm = vxg = runtime_a = runtime_b = active_runtime = bridge_logger = None
+    vxg_original: dict[str, str] = {}
+    uts_rm_objects: list[Any] = []
+    final_decision: dict[str, Any] = {}
+    diagnostic_completed = False
+
+    def switch_reference(label: str):
+        nonlocal active_runtime, runtime_a, runtime_b
+        if label == "A" and active_runtime is runtime_a:
+            return
+        if label == "B" and active_runtime is runtime_b:
+            return
+        if label == "A":
+            if runtime_a is None:
+                raise RuntimeError("runtime_a尚未建立")
+            switch_vxg_reference_payload(vxg, runtime_a, profiles["A"]["payload"], config, bridge_logger, logger, "A")
+            active_runtime = runtime_a
+        else:
+            if runtime_b is None:
+                runtime_b = make_vxg_runtime_config_for_basename(config, str(config["vxg"]["second_waveform_basename"]))
+            switch_vxg_reference_payload(vxg, runtime_b, profiles["B"]["payload"], config, bridge_logger, logger, "B")
+            active_runtime = runtime_b
+        time.sleep(float(config["vxg"].get("stimulus_settle_s", 2.0)))
+
+    def capture_label(mode_name: str, label: str):
+        rm, inst, idn = open_uts_query_only(config, logger)
+        uts_rm_objects.append(rm)
+        try:
+            state = probe_local_iq_state(inst, config, run_dir / mode_name / f"state_{label}", logger, f"{mode_name}_{label}")
+            fetch = capture_mode_fetch_repeats(inst, config, run_dir / mode_name / f"fetch_{label}", logger, label, mode_name)
+        finally:
+            close_uts_query_only(inst, logger, f"{mode_name}_{label}")
+        first = next((item for item in fetch.get("repeats", []) if item.get("expected_points")), None)
+        points = int(first["expected_points"]) if first else None
+        fs = float(first.get("sample_rate_sps", math.nan)) if first else None
+        read = run_generic_read_probe(config, run_dir / mode_name / f"read_{label}", logger, label, mode_name, points, fs)
+        return state, fetch, read, idn
+
+    try:
+        config_a = copy.deepcopy(config)
+        config_a["vxg"]["waveform_basename"] = str(config["vxg"]["waveform_basename"])
+        vxg_rm, vxg, runtime_a, vxg_original, bridge_logger, vxg_info = open_and_start_vxg(
+            config_a, profiles["A"]["payload"], logger
+        )
+        active_runtime = runtime_a
+        metadata["vxg_initial"] = vxg_info
+        runtime_b = make_vxg_runtime_config_for_basename(config, str(config["vxg"]["second_waveform_basename"]))
+
+        # 路径A：复频谱。
+        key = _read_operator_key(
+            str(config["operator_gate"]["spectrum_local_setup_prompt"]), {"Y", "N"},
+            float(config["operator_gate"]["local_setup_timeout_s"]), logger,
+        )
+        metadata["spectrum_local_A_key"] = key
+        spectrum_result = {"success": False, "reason": "操作员未确认复频谱本地状态"}
+        if key == "Y":
+            state_sa, fetch_sa, read_sa, _ = capture_label("spectrum", "A")
+            switch_reference("B")
+            visual = _read_operator_key(
+                str(config["operator_gate"]["spectrum_b_visual_prompt"]), {"Y", "N", "U"},
+                float(config["operator_gate"]["visual_timeout_s"]), logger,
+            )
+            metadata["spectrum_visual_B_key"] = visual
+            state_sb, fetch_sb, read_sb, _ = capture_label("spectrum", "B")
+            spectrum_result = evaluate_mode_path("spectrum", fetch_sa, read_sa, fetch_sb, read_sb, state_sa, state_sb, config)
+            spectrum_result["operator_visual_B_key"] = visual
+        save_yaml(run_dir / "spectrum_path_result.yaml", spectrum_result)
+
+        waveform_result = {"success": False, "skipped": False}
+        if spectrum_result.get("success") and bool(config["operator_gate"].get("skip_waveform_if_spectrum_success", True)):
+            waveform_result = {"success": False, "skipped": True, "reason": "复频谱原始复数I/Q路径已通过，按配置不再测试IQ波形路径"}
+        else:
+            switch_reference("A")
+            key_w = _read_operator_key(
+                str(config["operator_gate"]["waveform_local_setup_prompt"]), {"Y", "N"},
+                float(config["operator_gate"]["local_setup_timeout_s"]), logger,
+            )
+            metadata["waveform_local_A_key"] = key_w
+            if key_w == "Y":
+                state_wa, fetch_wa, read_wa, _ = capture_label("waveform", "A")
+                switch_reference("B")
+                visual_w = _read_operator_key(
+                    str(config["operator_gate"]["waveform_b_visual_prompt"]), {"Y", "N", "U"},
+                    float(config["operator_gate"]["visual_timeout_s"]), logger,
+                )
+                metadata["waveform_visual_B_key"] = visual_w
+                state_wb, fetch_wb, read_wb, _ = capture_label("waveform", "B")
+                waveform_result = evaluate_mode_path("waveform", fetch_wa, read_wa, fetch_wb, read_wb, state_wa, state_wb, config)
+                waveform_result["operator_visual_B_key"] = visual_w
+            else:
+                waveform_result = {"success": False, "skipped": False, "reason": "操作员未确认IQ波形本地状态"}
+        save_yaml(run_dir / "waveform_path_result.yaml", waveform_result)
+
+        success = bool(spectrum_result.get("success") or waveform_result.get("success"))
+        if success:
+            selected_path = "SPECTRUM" if spectrum_result.get("success") else "WAVEFORM"
+            selected_source = (spectrum_result if selected_path == "SPECTRUM" else waveform_result).get("selected_source", "")
+            final_decision = {
+                "diagnostic_version": "1.5",
+                "final_uts_remote_iq_success": True,
+                "decision": "KEEP_UTS3036A_REMOTE_IQ",
+                "selected_path": selected_path,
+                "selected_source": selected_source,
+                "conclusion": f"UTS3036A的{selected_path}原始复数I/Q路径通过严格重复性与A/B区分验证。",
+            }
+        else:
+            final_decision = {
+                "diagnostic_version": "1.5",
+                "final_uts_remote_iq_success": False,
+                "decision": "SWITCH_TO_UPO2104HD",
+                "selected_path": "NONE",
+                "recommended_next_step": "启动M9484C VXG＋UPO2104HD单通道长记录RF采集、13.56MHz数字下变频与参考I/Q对齐",
+                "conclusion": "复频谱和IQ波形两条官方原始复数I/Q路径均未通过最终判据，按预定边界停止UTS远程I/Q调试。",
+            }
+        final_decision["spectrum_path"] = spectrum_result
+        final_decision["waveform_path"] = waveform_result
+        save_yaml(run_dir / "final_decision.yaml", final_decision)
+        diagnostic_completed = True
+        metadata["status"] = "final_dual_path_diagnostic_completed"
+        logger.message(
+            f"V1.5最终判定：decision={final_decision['decision']}，selected_path={final_decision['selected_path']}，selected_source={final_decision.get('selected_source','')}",
+            level="OK" if success else "WARNING",
+        )
+    except Exception as error:
+        metadata["status"] = "diagnostic_error"
+        metadata["diagnostic_error"] = f"{type(error).__name__}: {error}"
+        metadata["diagnostic_traceback"] = traceback.format_exc()
+        logger.message(f"V1.5最终双路径诊断异常：{metadata['diagnostic_error']}", level="ERROR")
+    finally:
+        cleanup_extras = [item for item in (runtime_a, runtime_b) if item is not None and item is not active_runtime]
+        if active_runtime is not None and bridge_logger is not None:
+            metadata["vxg_cleanup"] = cleanup_vxg(
+                vxg_rm, vxg, active_runtime, vxg_original, bridge_logger, config, logger,
+                additional_delete_runtimes=cleanup_extras,
+            )
+        else:
+            metadata["vxg_cleanup"] = {"rf_off": False, "rf_off_confirmed": False, "deleted": False, "warnings": ["VXG未建立完整运行态"]}
+        warnings: list[str] = []
+        seen: set[int] = set()
+        for label, manager in [("VXG", vxg_rm)] + [(f"UTS_{i+1}", rm) for i, rm in enumerate(uts_rm_objects)]:
+            if manager is None or id(manager) in seen:
+                continue
+            seen.add(id(manager))
+            try:
+                manager.close()
+            except Exception as error:
+                warnings.append(f"{label}:{type(error).__name__}:{error}")
+        metadata["resource_manager_cleanup"] = {"warnings": warnings}
+        metadata["diagnostic_completed"] = diagnostic_completed
+        metadata["final_decision"] = final_decision
+        metadata["final_success"] = diagnostic_completed
+        save_yaml(run_dir / "metadata.yaml", metadata)
+        logger.message(f"VISA ResourceManager统一关闭完成：warnings={warnings}", level="OK" if not warnings else "WARNING")
+        logger.message("UTS本轮始终未接收任何write命令。现在请按频谱仪实体Esc恢复本地操作。", level="WARNING")
+    return metadata
+
+def main() -> int:
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = RESULTS_ROOT / run_id
+    logger = DebugLogger(run_dir)
+    try:
+        config = load_config()
+        activation = validate_config(config)
+        logger.message(
+            f"配置验证通过：mode={config['execution']['mode']}，activation={activation}",
+            level="OK",
+        )
+        save_yaml(run_dir / "effective_config.yaml", config)
+        if config["execution"]["mode"] == "offline_self_test":
+            result = run_offline_self_test(config, run_dir, logger)
+            exit_code = 0 if bool(result.get("success")) else 1
+        else:
+            result = run_hardware(config, run_dir, logger)
+            cleanup_ok = bool(result.get("vxg_cleanup", {}).get("rf_off_confirmed", False))
+            exit_code = 0 if bool(result.get("final_success")) and cleanup_ok else 2
+        logger.message(
+            f"程序结束：exit_code={exit_code}；结果目录={run_dir}",
+            level="OK" if exit_code == 0 else "WARNING",
+        )
+        return exit_code
+    except Exception as error:
+        logger.message(f"程序异常：{type(error).__name__}: {error}", level="ERROR")
+        (run_dir / "fatal_traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        return 1
+    finally:
+        logger.close()
+
+
+if __name__ == "__main__":
+    if os.environ.get("UTS_IQ_READ_WORKER") == "1":
+        raise SystemExit(read_worker_main())
+    raise SystemExit(main())

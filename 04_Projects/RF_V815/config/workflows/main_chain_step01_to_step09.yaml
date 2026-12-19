@@ -1,0 +1,77 @@
+# 新电脑默认离线，现场逐项确认后才可切换。
+workflow:
+  name: main_chain_step01_to_step09
+  mode: dry_run
+  start_from_step: step01
+  stop_on_failure: true
+  defer_uts_local_return_until_end: true
+  per_step_timeout_s: 300.0
+safety:
+  fixed_chain_confirmed: false
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  uts_iq_option_active_confirmed: false
+  uts_network_checked: false
+  manual_escape_after_run_confirmed: false
+  allow_nonvolatile_upload: false
+  allow_scope_configuration_and_capture: false
+  low_power_direct_vxg_chain_confirmed: false
+jobs:
+- step_id: step01
+  task: iq_upload
+  phase: 01_single_instrument
+  script: steps/01_single_instrument/step01_vxg.py
+  config: 01_single_instrument/step01_vxg.yaml
+  overrides:
+    tasks:
+      iq_upload:
+        allow_nonvolatile_upload: true
+    safety:
+      allow_rf_output: false
+- step_id: step02
+  task: unique_iq_alignment
+  phase: 01_single_instrument
+  script: steps/01_single_instrument/step02_uts3036a.py
+  config: 01_single_instrument/step02_uts3036a.yaml
+  overrides:
+    tasks:
+      unique_iq_alignment:
+        capture_repetitions: 3
+- step_id: step03
+  task: full_regression
+  phase: 01_single_instrument
+  script: steps/01_single_instrument/step03_upo2104hd.py
+  config: 01_single_instrument/step03_upo2104hd.yaml
+- step_id: step04
+  task: multi_power_cw
+  phase: 02_joint_debug
+  script: steps/02_joint_debug/step04_vxg_uts_cw.py
+  config: 02_joint_debug/step04_vxg_uts_cw.yaml
+- step_id: step05
+  task: three_instrument_cw
+  phase: 02_joint_debug
+  script: steps/02_joint_debug/step05_vxg_uts_upo_cw.py
+  config: 02_joint_debug/step05_vxg_uts_upo_cw.yaml
+- step_id: step06
+  task: unique_iq_acceptance
+  phase: 02_joint_debug
+  script: steps/02_joint_debug/step06_vxg_uts_iq_chain.py
+  config: 02_joint_debug/step06_vxg_uts_iq_chain.yaml
+- step_id: step07
+  task: three_power_points
+  phase: 03_calibration
+  script: steps/03_calibration/step07_cw_power_calibration.py
+  config: 03_calibration/step07_cw_power_calibration.yaml
+- step_id: step08
+  task: periodic_alignment
+  phase: 03_calibration
+  script: steps/03_calibration/step08_iq_timebase_calibration.py
+  config: 03_calibration/step08_iq_timebase_calibration.yaml
+- step_id: step09
+  task: unique_alignment
+  phase: 03_calibration
+  script: steps/03_calibration/step09_direct_chain_baseline.py
+  config: 03_calibration/step09_direct_chain_baseline.yaml
+

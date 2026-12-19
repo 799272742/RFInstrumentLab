@@ -1,0 +1,374 @@
+from dataclasses import dataclass
+import re
+import socket
+import struct
+from typing import Any
+
+import numpy as np
+
+
+@dataclass
+class OpenedInstrument:
+    rm: object
+    inst: object
+    resource: str
+    backend: str
+
+
+def backend_label(backend):
+    return "default" if backend is None else str(backend)
+
+
+def create_rm(backend=None):
+    # Lazy import keeps offline project validation independent of VISA installation.
+    import pyvisa
+    if backend is None:
+        return pyvisa.ResourceManager()
+    return pyvisa.ResourceManager(backend)
+
+
+def normalize_backend(backend):
+    if backend is None:
+        return None
+    text = str(backend).strip()
+    if text.lower() in {"default", "none", "null", ""}:
+        return None
+    return text
+
+
+def unique_backend_candidates(preferred_backend, configured_backends):
+    candidates = []
+    for item in [preferred_backend, *(configured_backends or [])]:
+        b = normalize_backend(item)
+        key = "default" if b is None else str(b)
+        if all(("default" if x is None else str(x)) != key for x in candidates):
+            candidates.append(b)
+    return candidates
+
+
+class RawSCPISocketInstrument:
+    """Minimal SCPI socket adapter for Keysight LAN Socket sessions.
+
+    Supports the operations used by this project:
+    write, write_raw, query, query_binary_values, timeout, close.
+    """
+
+    def __init__(self, host: str, port: int = 5025, timeout_ms: int = 5000):
+        self.host = str(host)
+        self.port = int(port)
+        self._timeout_ms = int(timeout_ms)
+        self.write_termination = "\n"
+        self.read_termination = "\n"
+        self._rx = bytearray()
+        self._sock = socket.create_connection(
+            (self.host, self.port),
+            timeout=max(self._timeout_ms / 1000.0, 0.001),
+        )
+        self._sock.settimeout(max(self._timeout_ms / 1000.0, 0.001))
+
+    @property
+    def timeout(self):
+        return self._timeout_ms
+
+    @timeout.setter
+    def timeout(self, value):
+        self._timeout_ms = int(value)
+        self._sock.settimeout(max(self._timeout_ms / 1000.0, 0.001))
+
+    def _recv_more(self, minimum: int = 1):
+        while len(self._rx) < minimum:
+            chunk = self._sock.recv(max(4096, minimum - len(self._rx)))
+            if not chunk:
+                raise ConnectionError("SCPI socket closed by instrument")
+            self._rx.extend(chunk)
+
+    def _read_exact(self, n: int) -> bytes:
+        self._recv_more(n)
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
+
+    def _read_until(self, terminator: bytes = b"\n") -> bytes:
+        while True:
+            idx = self._rx.find(terminator)
+            if idx >= 0:
+                end = idx + len(terminator)
+                out = bytes(self._rx[:end])
+                del self._rx[:end]
+                return out
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("SCPI socket closed before termination")
+            self._rx.extend(chunk)
+
+    def _consume_optional_lf(self):
+        if self._rx:
+            if self._rx[:1] == b"\n":
+                del self._rx[:1]
+            return
+        old = self._sock.gettimeout()
+        try:
+            self._sock.settimeout(0.05)
+            try:
+                b = self._sock.recv(1)
+            except socket.timeout:
+                return
+            if b and b != b"\n":
+                self._rx.extend(b)
+        finally:
+            self._sock.settimeout(old)
+
+    def write_raw(self, data: bytes):
+        payload = bytes(data)
+        self._sock.sendall(payload)
+        return len(payload)
+
+    def write(self, cmd: str):
+        text = str(cmd)
+        term = self.write_termination or ""
+        if term and not text.endswith(term):
+            text += term
+        payload = text.encode("ascii")
+        self._sock.sendall(payload)
+        return len(payload)
+
+    def query(self, cmd: str):
+        self.write(cmd)
+        term = (self.read_termination or "\n").encode("ascii")
+        raw = self._read_until(term)
+        return raw[:-len(term)].decode("ascii", errors="replace")
+
+    def query_binary_values(
+        self,
+        cmd: str,
+        datatype: str = "f",
+        is_big_endian: bool = False,
+        container=list,
+        expect_termination: bool = True,
+        **kwargs,
+    ):
+        self.write(cmd)
+        first = self._read_exact(1)
+        if first != b"#":
+            # Give useful diagnostics if the instrument returned ASCII error/text.
+            self._rx = bytearray(first) + self._rx
+            text = self._read_until(b"\n").decode("ascii", errors="replace")
+            raise RuntimeError(f"Expected IEEE binary block, got: {text!r}")
+        ndigits_b = self._read_exact(1)
+        if not ndigits_b.isdigit():
+            raise RuntimeError(f"Invalid IEEE block digit count: {ndigits_b!r}")
+        ndigits = int(ndigits_b.decode("ascii"))
+        if ndigits <= 0:
+            raise RuntimeError("Indefinite-length IEEE blocks are not used by this project")
+        nbytes = int(self._read_exact(ndigits).decode("ascii"))
+        payload = self._read_exact(nbytes)
+        if expect_termination:
+            self._consume_optional_lf()
+
+        endian = ">" if is_big_endian else "<"
+        if datatype == "f":
+            dtype = np.dtype(endian + "f4")
+        elif datatype == "d":
+            dtype = np.dtype(endian + "f8")
+        else:
+            raise ValueError(f"Unsupported datatype for raw SCPI socket: {datatype!r}")
+        if len(payload) % dtype.itemsize:
+            raise RuntimeError(
+                f"Binary payload length {len(payload)} is not divisible by {dtype.itemsize}"
+            )
+        values = np.frombuffer(payload, dtype=dtype).copy()
+        if container is np.array:
+            return values
+        try:
+            return container(values)
+        except Exception:
+            return values.tolist()
+
+    def close(self):
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+def parse_tcpip_socket_resource(resource: str):
+    m = re.fullmatch(
+        r"TCPIP\d*::([^:]+)::(\d+)::SOCKET",
+        str(resource).strip(),
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        raise ValueError(f"Not a TCPIP SOCKET resource: {resource}")
+    return m.group(1), int(m.group(2))
+
+
+def open_raw_socket_resource(resource: str, timeout_ms: int = 5000):
+    host, port = parse_tcpip_socket_resource(resource)
+    inst = RawSCPISocketInstrument(host, port, timeout_ms=timeout_ms)
+    return OpenedInstrument(
+        rm=None,
+        inst=inst,
+        resource=str(resource),
+        backend="raw_socket",
+    )
+
+
+def safe_query(inst, cmd, timeout_ms=None):
+    old_timeout = getattr(inst, "timeout", None)
+    try:
+        if timeout_ms is not None:
+            inst.timeout = int(timeout_ms)
+        response = inst.query(cmd)
+        return {
+            "ok": True,
+            "command": cmd,
+            "response": response.strip(),
+            "error": None,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "command": cmd,
+            "response": None,
+            "error": repr(e),
+        }
+    finally:
+        if timeout_ms is not None and old_timeout is not None:
+            try:
+                inst.timeout = old_timeout
+            except Exception:
+                pass
+
+
+def safe_write(inst, cmd, timeout_ms=None):
+    old_timeout = getattr(inst, "timeout", None)
+    try:
+        if timeout_ms is not None:
+            inst.timeout = int(timeout_ms)
+        written = inst.write(cmd)
+        return {
+            "ok": True,
+            "command": cmd,
+            "written": written,
+            "error": None,
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "command": cmd,
+            "written": None,
+            "error": repr(e),
+        }
+    finally:
+        if timeout_ms is not None and old_timeout is not None:
+            try:
+                inst.timeout = old_timeout
+            except Exception:
+                pass
+
+
+def drain_errors(inst, max_count=20, timeout_ms=None):
+    out = []
+    for _ in range(int(max_count)):
+        r = safe_query(inst, "SYSTem:ERRor?", timeout_ms=timeout_ms)
+        out.append(r)
+        if not r["ok"]:
+            break
+        s = (r["response"] or "").strip()
+        if s.startswith("+0") or s.startswith("0,") or s == "0":
+            break
+    return out
+
+
+def open_resource(resource, backend=None, timeout_ms=5000):
+    if str(backend).strip().lower() == "raw_socket":
+        return open_raw_socket_resource(resource, timeout_ms=timeout_ms)
+
+    rm = create_rm(backend)
+    try:
+        inst = rm.open_resource(resource)
+    except Exception:
+        try:
+            rm.close()
+        except Exception:
+            pass
+        raise
+
+    inst.timeout = int(timeout_ms)
+    try:
+        inst.write_termination = "\n"
+        inst.read_termination = "\n"
+    except Exception:
+        pass
+
+    return OpenedInstrument(
+        rm=rm,
+        inst=inst,
+        resource=str(resource),
+        backend=backend_label(backend),
+    )
+
+
+def close_opened(opened):
+    if opened is None:
+        return
+    try:
+        opened.inst.close()
+    except Exception:
+        pass
+    if opened.rm is not None:
+        try:
+            opened.rm.close()
+        except Exception:
+            pass
+
+
+def discover_resources(backends):
+    records = []
+    for backend in backends:
+        rec = {
+            "backend": backend_label(backend),
+            "resources": [],
+            "error": None,
+        }
+        rm = None
+        try:
+            rm = create_rm(backend)
+            rec["resources"] = list(rm.list_resources())
+        except Exception as e:
+            rec["error"] = repr(e)
+        finally:
+            if rm is not None:
+                try:
+                    rm.close()
+                except Exception:
+                    pass
+        records.append(rec)
+    return records
+
+
+# Backward-compatible aliases.
+def rm_for(backend):
+    return create_rm(backend)
+
+def label(backend):
+    return backend_label(backend)
+
+def open_inst(resource, backend=None, timeout_ms=5000):
+    opened = open_resource(resource, backend=backend, timeout_ms=timeout_ms)
+    return opened.rm, opened.inst
+
+def close_inst(rm, inst):
+    try:
+        inst.close()
+    except Exception:
+        pass
+    if rm is not None:
+        try:
+            rm.close()
+        except Exception:
+            pass

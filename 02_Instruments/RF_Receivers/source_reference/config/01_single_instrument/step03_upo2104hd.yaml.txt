@@ -1,0 +1,39 @@
+step:
+  id: step03
+  name: upo2104hd
+  active_task: short_capture
+run:
+  mode: dry_run
+common:
+  channel: 3
+  carrier_frequency_hz: 13560000.0
+  configure_input_load_ohm: 50
+  configure_vertical_scale_v_per_div: 0.01
+  stimulus_mode: auto_vxg_cw
+  stimulus_power_dbm: -30.0
+  stimulus_settle_s: 0.8
+  minimum_raw_unique_count: 8
+  maximum_invalid_word_sentinel_fraction: 0.05
+  minimum_valid_peak_to_peak_v: 0.001
+  minimum_valid_ac_rms_v: 0.0002
+  maximum_frequency_error_hz: 2000000.0
+  chunk_points: 25000
+  reset_normal_waveform_window: true
+tasks:
+  short_capture:
+    profile: screen_short
+  raw_500k:
+    profile: raw_500k
+  raw_5m:
+    profile: raw_5m
+  full_regression:
+    subtasks:
+    - short_capture
+    - raw_500k
+safety:
+  allow_scope_configuration_and_capture: false
+  low_power_direct_vxg_chain_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  allow_vxg_rf_output: false
+  external_signal_present_confirmed: false

@@ -1,0 +1,73 @@
+uni_t_upo2104hd_rf_waveform:
+  active_profile: screen_short
+  channel: 3
+  carrier_frequency_hz: 13.56e6
+  allow_scope_configuration_and_capture: false
+  low_power_direct_vxg_chain_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  configure_input_load_ohm: 50
+  configure_coupling: DC
+  configure_probe_ratio: 1X
+  configure_bandwidth_limit: FULL
+  configure_vertical_scale_v_per_div: 0.02
+  configure_vertical_offset_v: 0.0
+  disable_other_analog_channels: true
+  acquisition_type: NORMal
+  acquisition_settle_s: 1.0
+  timebase_offset_s: 0.0
+  chunk_points: 25000
+  word_byte_order: little
+  restore_instrument_settings: true
+  resume_run_after_capture: true
+  save_screen_png: true
+  save_raw_npy: true
+  save_npz: true
+  save_preview_csv: true
+  save_png: true
+  preview_points: 20000
+  fft_points: 1048576
+  zoom_cycles: 10
+  maximum_harmonic: 5
+  minimum_effective_sample_rate_sps: 200.0e6
+  minimum_raw_unique_count: 8
+  maximum_invalid_word_sentinel_fraction: 0.05
+  minimum_valid_peak_to_peak_v: 0.001
+  minimum_valid_ac_rms_v: 0.0002
+  maximum_frequency_error_hz: 2000000.0
+  reset_normal_waveform_window: true
+  profiles:
+    screen_short:
+      step_label: UPO短记录
+      # NORMAL短记录仅验证波形存在、幅度、原始码与数据出口；载波频率由RAW 500K负责验收。
+      validate_carrier_frequency: false
+      waveform_mode: NORMal
+      memory_depth: 25K
+      timebase_scale_s_per_div: 5.0e-08
+      require_exact_downloaded_points: false
+      save_full_csv: true
+    raw_500k:
+      step_label: UPO RAW 500K
+      validate_carrier_frequency: true
+      waveform_mode: RAW
+      memory_depth: 500K
+      timebase_scale_s_per_div: 0.0001
+      require_exact_downloaded_points: true
+      save_full_csv: false
+    raw_5m:
+      step_label: UPO RAW 5M
+      validate_carrier_frequency: true
+      waveform_mode: RAW
+      memory_depth: 5M
+      timebase_scale_s_per_div: 0.0002
+      require_exact_downloaded_points: true
+      save_full_csv: false
+  metadata:
+    connection_type: USB Device
+    visa_backend: Keysight系统VISA
+    resource: USB0::0x5656::0x0832::APH2325150005::0::INSTR
+    source: Keysight M9484C VXG
+    splitter: 已校准二路功分器
+    splitter_branch_nominal_loss_db: -3.0
+    scope_branch: UPO2104HD CH3
+    parallel_instrument: UNI-T UTS3036A
+    power_amplifier_connected: false

@@ -1,0 +1,20 @@
+# V0.1.8运行顺序
+
+当前只执行：
+
+```powershell
+python validate_project.py
+python check_environment.py
+python -m pytest tests -q
+python step05_manual_capability_probe.py
+```
+
+VXG RF必须为OFF。
+
+把Step05控制台输出贴回后再决定是否执行：
+
+```powershell
+python step06_staged_sample_rate_probe.py
+```
+
+不要运行V0.1.7.3的Step04C。不要主动执行Fast Capture。不要更改N9021B网络配置或固件。

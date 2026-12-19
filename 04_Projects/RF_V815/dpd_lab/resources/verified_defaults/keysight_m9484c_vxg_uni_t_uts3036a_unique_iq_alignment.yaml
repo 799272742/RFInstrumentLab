@@ -1,0 +1,138 @@
+keysight_m9484c_vxg_uni_t_uts3036a_unique_iq_alignment:
+  step_label: 长周期唯一I/Q对齐
+  purpose: 使用长周期非重复伪随机宽带I/Q，验证UTS3036A短记录能够在完整VXG参考周期内找到唯一位置，并完成采样率、分数时延、频偏和复增益对齐
+
+  carrier_frequency_hz: 13.56e6
+  output_power_dbm: -25.0
+  settle_time_s: 1.5
+  capture_repetitions: 10
+  repetition_interval_s: 0.5
+
+  # 发布包安全默认值：八项必须全部为false或全部为true。
+  allow_nonvolatile_upload: false
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  uts_iq_option_active_confirmed: false
+  uts_network_checked: false
+  manual_escape_after_run_confirmed: false
+
+  chain_ids:
+    vxg_output_cable: C_TX1
+    downstream_cable: C_TX2
+    excitation_path_definition: TX0 = C_TX1 + C_TX2
+    splitter: S0
+    analyzer_branch: S0-A + CA
+    scope_branch: S0-B + CB
+    reference: PC/VXG长周期唯一复数I/Q x[n]
+    measurement: UTS3036A IQ复频谱SPECtrum0复数I/Q y[n]
+
+  # 4096点在2 MSa/s下周期为2.048 ms；UTS单帧约143.964 us，仅覆盖约7.0%，
+  # 因此每帧应在完整周期内得到唯一时间位置，而不能依赖短周期折叠。
+  waveform_basename: DPD_UNIQUE_IQ_ALIGNMENT
+  waveform_msus: NVCSVWFM1
+  waveform_sample_rate_sps: 2.0e6
+  unique_sequence_sample_count: 4096
+  upload_sample_count: 4096
+  occupied_half_bandwidth_hz: 400.0e3
+  waveform_amplitude_peak: 0.45
+  waveform_random_seed: 13567
+  csv_decimal_places: 9
+  delete_existing_same_name_before_upload: true
+  delete_project_waveform_after_run: true
+  restore_vxg_signal_state: true
+  set_waveform_header_sample_rate: true
+  set_waveform_header_rms: true
+
+  # I/Q记录扫描真机推荐配置。
+  uts_expected_model: UTS3036A
+  uts_expected_serial_number: ASAC125460003
+  uts_expected_firmware: V1.04.0079
+  uts_center_frequency_hz: 13.56e6
+  uts_center_frequency_tolerance_hz: 1.0
+  uts_span_hz: 2.0e6
+  uts_span_tolerance_hz: 1.0
+  uts_rbw_hz: 10.0e3
+  uts_rbw_tolerance_hz: 1.0
+  uts_if_path_auto: true
+  uts_if_path_manual_value: B40M
+  uts_attenuation_auto: false
+  uts_attenuation_db: 10
+  uts_preamplifier_enabled: false
+  uts_average_enabled: false
+  uts_fft_window: HANNing
+  uts_trigger_source: IMMediate
+  uts_transfer_format: ASCII
+  uts_final_continuous_state: true
+  uts_control_timeout_ms: 10000
+  uts_mode_switch_wait_s: 1.0
+  uts_error_query: DISABLED
+  uts_maximum_error_reads: 20
+
+  uts_info_query: :FETCh:SPECtrum1?
+  uts_iq_query: :FETCh:SPECtrum0?
+  uts_acquisition_timeout_ms: 30000
+  minimum_uts_iq_points: 1000
+  minimum_finite_pair_fraction: 1.0
+  minimum_iq_rms_v: 1.0e-9
+  maximum_abs_iq_component_v: 10.0
+  require_exact_iq_value_count: true
+  require_complex_flag: true
+
+  expected_uts_iq_points: 1001
+  allowed_uts_iq_point_deviation: 0
+  expected_uts_sample_rate_sps: 6.9531e6
+  maximum_uts_sample_rate_deviation_sps: 2000.0
+  expected_uts_record_duration_us: 143.964
+  maximum_uts_record_duration_deviation_us: 1.0
+  maximum_waveform_period_fraction_per_capture: 0.15
+
+  remove_reference_dc: true
+  remove_measured_dc: true
+  evaluate_conjugated_iq: true
+  maximum_sample_rate_error_ppm_for_search: 12000.0
+  coarse_sample_rate_grid_points: 25
+  coarse_peak_exclusion_output_samples: 32
+  maximum_frequency_offset_hz_for_search: 5000.0
+  optimizer_max_iterations: 700
+  optimizer_tolerance: 1.0e-8
+  optimizer_start_count: 5
+  interpolation_order: 3
+
+  # 长周期唯一序列比短周期校准更接近后续DPD数据，但门槛略放宽。
+  minimum_normalized_correlation: 0.98
+  maximum_nmse_db: -15.0
+  maximum_evm_percent: 18.0
+  minimum_position_psr_db: 4.0
+  minimum_position_peak_margin: 0.15
+  maximum_abs_sample_rate_error_ppm: 12000.0
+  maximum_abs_frequency_offset_hz: 5000.0
+  maximum_reported_sample_rate_peak_to_peak_sps: 1000.0
+  maximum_estimated_sample_rate_peak_to_peak_sps: 5000.0
+  maximum_record_duration_peak_to_peak_us: 0.5
+  maximum_gain_magnitude_peak_to_peak_relative: 0.20
+  require_all_repetitions_quality_ok: true
+  require_orientation_consistent: true
+
+  save_reference_files: true
+  save_each_raw_response: true
+  save_each_measured_csv: true
+  save_each_measured_npz: true
+  save_each_aligned_npz: true
+  save_each_alignment_csv: true
+  save_each_alignment_png: true
+  save_summary_csv: true
+  save_summary_yaml: true
+  save_metadata: true
+
+  error_query_vxg: :SYSTem:ERRor?
+  maximum_error_reads: 30
+  vxg_rf_off_retries: 3
+  vxg_rf_off_retry_delay_s: 0.2
+
+  notes: >-
+    I/Q时间轴校准已在真机完成10帧严格验证：相关系数最低0.99805、最差NMSE -24.09 dB、
+    最差EVM 6.26%。长周期唯一I/Q对齐不再使用48 us短周期，而使用4096点、2.048 ms长周期
+    唯一伪随机宽带I/Q。UTS每帧仅截取约144 us，算法必须在完整参考周期内找到唯一位置。
+    正式数据路径仍仅使用FETCh:SPECtrum1?和FETCh:SPECtrum0?；WAVeform0禁止使用。

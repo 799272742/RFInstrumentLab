@@ -1,0 +1,39 @@
+# V0.1.12.1官方Keysight依据摘要
+
+## M9484C外部参考
+
+Keysight M9484C Reference帮助页定义：
+
+- `:ROSCillator:SOURce INTernal|EXTernal`
+- `:ROSCillator:SOURce:CURRent?`
+- `:ROSCillator:SOURce:AUTO ON|OFF`
+- `:ROSCillator:FREQuency:EXTernal <freq>`
+- `:ROSCillator:FREQuency:EXTernal:LRANge NARRow|WIDE`
+
+Current Reference Source只有在外部REF IN信号实际存在并被采用时才返回External。
+
+官方说明改变参考源/外部参考频率可能需要最长约30 s重新获得频率锁定，
+因此本项目使用35 s超时。
+
+官方页面：
+Keysight M9484C VXG — Reference
+https://helpfiles.keysight.com/csg/m9484/Content/GPSS/Reference.htm
+
+## N9021B后面板参考接口
+
+N9021B Data Sheet：
+- Rear 10 MHz Out：BNC female，50 ohm nominal，输出幅度≥0 dBm nominal
+- Ext Ref In：BNC female，50 ohm nominal，输入幅度5~10 dBm nominal
+
+本项目当前借用期采用：
+N9021B 10 MHz Out -> M9484C REF In
+
+而不是反向直接裸线连接。
+
+N9021B Data Sheet：
+https://www.keysight.com/content/dam/keysight/en/doc/ungate/data-sheets/N9021B-MXA-Signal-Analyzer.pdf
+
+## 注意
+
+上述网页/数据表只用于确定仪器接口和参考时钟配置。
+本项目自己的Step10E/10F真机结果才作为后续DPD实验的实际能力冻结依据。

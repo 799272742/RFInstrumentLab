@@ -1,0 +1,54 @@
+# Step10：正式DPD x[n]/y[n]自动对齐与标准dataset
+
+## 为什么不冻结一个delay数值
+
+当前M9484C波形是自由运行的。
+N9021B单次采集开始时，VXG可能处于参考周期的任意位置。
+因此`source_start_samples`是：
+
+参考周期播放位置
++
+物理链路时延
++
+采样时钟微偏差的联合映射结果。
+
+对DPD训练而言，这完全够用：
+它能把每个y[n]找到正确的x[n]。
+
+但不能把它直接解释成“电缆+PA的绝对group delay”。
+
+## 对齐做什么
+
+每个Run自动估计：
+- normal/conjugated
+- source start（浮点sample）
+- effective sample rate
+- sample-rate error ppm
+- residual CFO
+- global complex gain
+- global complex offset
+
+随后得到：
+- x_aligned
+- y_aligned_physical
+- y_affine_normalized
+
+## 为什么保留两种y
+
+`y_aligned_physical`：
+只做方向/CFO/时间映射。
+默认用于保留真实PA非线性。
+
+`y_affine_normalized`：
+只去除一个全局复增益和复偏置。
+用于QA、归一化和部分ILA模型。
+
+项目永远保存raw capture，不只保存归一化结果。
+
+## Dataset split
+
+两端各trim 128点。
+剩余有效点按连续时间块：
+70% train / 15% validation / 15% test。
+
+不shuffle，避免记忆模型跨集合泄漏。

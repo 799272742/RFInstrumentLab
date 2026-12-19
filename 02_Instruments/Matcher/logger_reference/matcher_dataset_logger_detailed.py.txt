@@ -1,0 +1,1560 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+射频电源自动阻抗匹配器
+串口控制 + 数据采集 + 负载阻抗/反射系数反推 + CSV数据集保存脚本
+
+一、脚本用途
+------------
+本脚本用于绕过厂家上位机界面，直接通过 Python 串口和匹配器通讯，实现以下功能：
+
+1. 发送自动匹配、停止匹配、手动设置电容、设置预设电容等控制命令；
+2. 实时接收匹配器返回的数据帧；
+3. 解析当前源端导纳、当前 C1/C2、电压幅值原始值、电流幅值原始值、相位差原始值；
+4. 根据你给出的匹配网络拓扑，反推出真实负载阻抗 ZL 及反射系数 Gamma；
+5. 在“匹配稳定后”自动把结果保存为 CSV 的一行，用于后续训练残差拟合网络。
+
+二、重要说明
+------------
+1. 本脚本依据你提供的《匹配器通信协议说明》和《使用维护说明书》编写。
+2. 协议文档明确了：
+   - 上位机发送帧头是 0x55AA，数据区 16 字节；
+   - 匹配器返回帧头是 0x55AB，数据区 25 字节；
+   - 匹配器约每 0.2 s 返回一次数据帧；
+   - 通讯参数为 115200、8N1、无校验。
+3. 协议中没有给出“电压幅值 / 电流幅值 / 相位差”的工程量换算系数，
+   所以本脚本把它们作为 raw 原始计数保存，不强行解释成 V / A / 度。
+4. 本脚本反推负载阻抗时，不依赖 V/I/相位字段，只依赖：
+   源端导纳 + 当前 C1/C2 + 固定 L1/L2/C3 + 工作频率。
+5. 协议中给了“频率补偿 32 位字段”，但没有写清楚单位/比例。
+   因此本脚本默认发 0，内部计算频率直接使用你在 main 里设置的 FREQ_HZ。
+
+三、匹配网络拓扑（按你给出的原理图）
+------------------------------------
+源端节点看到两条支路并联：
+
+支路A：C2 串联 L2 接地
+支路B：C1 串联 L1，再接到右侧节点；右侧节点为 ZL 与 C3 并联接地
+
+即：
+
+                ┌──── C1 ──── L1 ────┬──── ZL ────┐
+源端节点 ───────┤                      │            │
+                │                     C3           地
+                └──── C2 ──── L2 ─────┴────────────┘
+
+因此：
+    Y_in = 1 / Z_shunt + 1 / (Z_series + Z_right)
+
+其中：
+    Z_shunt  = Z_C2 + Z_L2
+    Z_series = Z_C1 + Z_L1
+    Z_right  = ZL // Z_C3
+
+已知 Y_in 后，可反推：
+    Y_branch = Y_in - 1 / Z_shunt
+    Z_right  = 1 / Y_branch - Z_series
+    Y_load   = 1 / Z_right - 1 / Z_C3
+    ZL       = 1 / Y_load
+    Gamma_L  = (ZL - Z0) / (ZL + Z0)
+
+四、使用方式
+------------
+直接运行本脚本，不需要命令行参数。
+你只需要在文件最后的 if __name__ == "__main__": 下面，
+把需要修改的参数直接改掉即可。
+"""
+
+# ==============================
+# 导入依赖库
+# ==============================
+
+# 标准库：用于 CSV 保存
+import csv
+
+# 标准库：用于数学计算
+import math
+
+# 标准库：用于等待和时间戳
+import time
+
+# 标准库：双端队列，用于判断“连续多帧稳定”
+from collections import deque
+
+# 标准库：dataclass 用于组织一帧数据
+from dataclasses import dataclass, asdict
+
+# 标准库：生成可读时间字符串
+from datetime import datetime
+
+# 标准库：文件路径操作
+from pathlib import Path
+
+# typing 只是为了让代码结构更清楚，可删可不删
+from typing import Deque, Dict, List, Optional
+
+# 第三方库：串口通信
+import serial
+
+# 第三方库：列出电脑串口
+from serial.tools import list_ports
+
+
+# ==============================
+# 数据结构定义
+# ==============================
+
+@dataclass
+class MatcherConfig:
+    """
+    匹配器运行配置。
+
+    这个类的作用：
+    1. 统一保存串口参数；
+    2. 统一保存匹配网络固定器件参数；
+    3. 统一保存“匹配完成”的判定阈值；
+    4. 统一保存 CSV 文件路径等运行选项。
+    """
+
+    # 串口号，例如 "COM10"
+    port: str
+
+    # 波特率，协议文档给的是 115200
+    baudrate: int
+
+    # 串口读取超时时间，单位秒
+    timeout: float
+
+    # 计算阻抗时采用的工作频率，单位 Hz
+    freq_hz: float
+
+    # 参考阻抗，通常是 50 欧姆
+    z0_ohm: float
+
+    # 固定电感 L1，单位 H
+    l1_h: float
+
+    # 固定电感 L2，单位 H
+    l2_h: float
+
+    # 固定电容 C3，单位 F
+    c3_f: float
+
+    # 判断匹配“稳定完成”时，要求连续多少帧都满足条件
+    stable_frames: int
+
+    # 连续稳定时，C1 的允许波动范围，单位 pF
+    c1_tol_pf: float
+
+    # 连续稳定时，C2 的允许波动范围，单位 pF
+    c2_tol_pf: float
+
+    # 源端反射系数幅值阈值
+    gamma_src_threshold: float
+
+    # 认为“入射功率太低，不适合记为有效样本”的下限
+    min_v_amp_raw: int
+
+    # 是否每一帧都在屏幕上打印
+    print_every_frame: bool
+
+    # CSV 输出文件路径
+    csv_path: str
+
+    # 发给匹配器的频率补偿字，默认先设为 0
+    frequency_compensation_word: int = 0
+
+
+@dataclass
+class FrameData:
+    """
+    一帧数据的完整结构。
+
+    这个类里同时保存：
+    1. 协议原始字段；
+    2. 由源端导纳推出来的源端阻抗和源端反射系数；
+    3. 根据拓扑进一步反推出的负载阻抗和负载端反射系数；
+    4. 求解是否成功及备注信息。
+    """
+
+    # 时间戳，便于后续排查
+    timestamp: str
+
+    # 匹配器发来的帧计数
+    counter_rx: int
+
+    # 当前工作模式
+    mode: int
+
+    # 协议中 mode 有重复字段，这里保留第二个
+    mode_dup: int
+
+    # 是否使能匹配
+    match_enable: int
+
+    # 源端导纳实部，单位 S
+    y_real_s: float
+
+    # 源端导纳虚部，单位 S
+    y_imag_s: float
+
+    # 当前串联电容，单位 pF
+    c1_pf: float
+
+    # 当前并联电容，单位 pF
+    c2_pf: float
+
+    # 协议里的 32 位电压幅值原始数值
+    v_amp_raw: int
+
+    # 协议里的 32 位电流幅值原始数值
+    i_amp_raw: int
+
+    # 协议里的 16 位相位差原始数值
+    phase_raw: int
+
+    # 回显的上位机计数低字节
+    counter_tx_low: int
+
+    # 回显的上位机计数高字节
+    counter_tx_high: int
+
+    # 源端阻抗实部，单位欧姆
+    zin_real_ohm: float
+
+    # 源端阻抗虚部，单位欧姆
+    zin_imag_ohm: float
+
+    # 源端反射系数实部
+    gamma_src_real: float
+
+    # 源端反射系数虚部
+    gamma_src_imag: float
+
+    # 源端反射系数幅值
+    gamma_src_abs: float
+
+    # 源端反射系数相位，单位度
+    gamma_src_deg: float
+
+    # 反推出的真实负载阻抗实部，单位欧姆
+    zl_real_ohm: float
+
+    # 反推出的真实负载阻抗虚部，单位欧姆
+    zl_imag_ohm: float
+
+    # 负载端反射系数实部
+    gamma_load_real: float
+
+    # 负载端反射系数虚部
+    gamma_load_imag: float
+
+    # 负载端反射系数幅值
+    gamma_load_abs: float
+
+    # 负载端反射系数相位，单位度
+    gamma_load_deg: float
+
+    # 是否反推成功，1 成功，0 失败
+    solve_ok: int
+
+    # 备注信息
+    note: str
+
+
+# ==============================
+# 时间与字节处理工具函数
+# ==============================
+
+def now_str() -> str:
+    """
+    返回当前时间字符串。
+
+    返回格式示例：
+    2026-04-21 20:15:30.123
+    """
+    # 先生成包含微秒的时间字符串
+    full_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    # 只保留到毫秒
+    return full_str[:-3]
+
+
+def int16_from_lo_hi(lo: int, hi: int) -> int:
+    """
+    把“低字节 + 高字节”解析成有符号 16 位整数。
+
+    参数：
+        lo: 低 8 位
+        hi: 高 8 位
+
+    返回：
+        Python int，有符号
+    """
+    # 按小端拼接成 16 位无符号值
+    value = (hi << 8) | lo
+
+    # 如果最高位为 1，说明原值是负数
+    if value >= 0x8000:
+        # 转成 Python 的负数表示
+        value -= 0x10000
+
+    # 返回结果
+    return value
+
+
+def uint16_from_lo_hi(lo: int, hi: int) -> int:
+    """
+    把“低字节 + 高字节”解析成无符号 16 位整数。
+    """
+    # 直接按小端拼接
+    return (hi << 8) | lo
+
+
+def int32_from_4bytes(b0: int, b1: int, b2: int, b3: int) -> int:
+    """
+    把 4 个字节解析成有符号 32 位整数，小端格式。
+    """
+    # 先拼成 32 位无符号值
+    value = (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+
+    # 若最高位是 1，则按补码解释为负数
+    if value >= 0x80000000:
+        value -= 0x100000000
+
+    # 返回结果
+    return value
+
+
+def uint32_from_4bytes(b0: int, b1: int, b2: int, b3: int) -> int:
+    """
+    把 4 个字节解析成无符号 32 位整数，小端格式。
+    """
+    # 小端拼接
+    return (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+
+
+def split_u16_le(value: int) -> List[int]:
+    """
+    把一个整数拆成 16 位小端的两个字节：[低字节, 高字节]。
+    """
+    # 保证只取低 16 位
+    value = int(value) & 0xFFFF
+
+    # 返回小端字节列表
+    return [value & 0xFF, (value >> 8) & 0xFF]
+
+
+def split_i32_le(value: int) -> List[int]:
+    """
+    把一个整数拆成 32 位小端的四个字节。
+
+    即：
+    [最低8位, 次低8位, 次高8位, 最高8位]
+    """
+    # 限制到 32 位范围内
+    value = int(value) & 0xFFFFFFFF
+
+    # 按小端顺序返回
+    return [
+        value & 0xFF,
+        (value >> 8) & 0xFF,
+        (value >> 16) & 0xFF,
+        (value >> 24) & 0xFF,
+    ]
+
+
+def list_serial_ports() -> List[str]:
+    """
+    列出当前电脑可用串口。
+
+    返回：
+        例如 ["COM3", "COM10"]
+    """
+    # 遍历 pyserial 检测到的串口对象，只取名字
+    return [p.device for p in list_ports.comports()]
+
+
+def complex_angle_deg(z: complex) -> float:
+    """
+    计算复数的相角（单位：度）。
+    """
+    # atan2 能正确处理四象限
+    return math.degrees(math.atan2(z.imag, z.real))
+
+
+# ==============================
+# 射频元件阻抗与反射系数计算函数
+# ==============================
+
+def z_cap(c_f: float, omega: float) -> complex:
+    """
+    计算电容阻抗 Zc = 1 / (j * w * C)
+
+    参数：
+        c_f: 电容值，单位 F
+        omega: 角频率，单位 rad/s
+    """
+    # 电容不能为 0 或负数
+    if c_f <= 0:
+        raise ValueError("电容值必须为正")
+
+    # 直接返回复阻抗
+    return 1 / (1j * omega * c_f)
+
+
+def z_ind(l_h: float, omega: float) -> complex:
+    """
+    计算电感阻抗 Zl = j * w * L
+    """
+    # 电感不能为负
+    if l_h < 0:
+        raise ValueError("电感值不能为负")
+
+    # 返回复阻抗
+    return 1j * omega * l_h
+
+
+def z_parallel(z1: complex, z2: complex) -> complex:
+    """
+    计算两个阻抗并联后的等效阻抗。
+
+    公式：
+        Z = 1 / (1/Z1 + 1/Z2)
+    """
+    # 如果某个支路接近短路，则并联结果近似短路
+    if abs(z1) < 1e-30:
+        return 0j
+    if abs(z2) < 1e-30:
+        return 0j
+
+    # 先算总导纳
+    y_total = 1 / z1 + 1 / z2
+
+    # 如果总导纳接近 0，则说明接近开路
+    if abs(y_total) < 1e-30:
+        return complex(float("inf"), 0.0)
+
+    # 返回并联阻抗
+    return 1 / y_total
+
+
+def gamma_from_z(z_load: complex, z0: float) -> complex:
+    """
+    由负载阻抗计算反射系数。
+
+    公式：
+        Gamma = (ZL - Z0) / (ZL + Z0)
+    """
+    # 分母如果太小，说明结果不可靠
+    if abs(z_load + z0) < 1e-30:
+        return complex(float("nan"), float("nan"))
+
+    # 返回反射系数
+    return (z_load - z0) / (z_load + z0)
+
+
+def solve_load_from_source_admittance(
+    y_in: complex,
+    c1_pf: float,
+    c2_pf: float,
+    freq_hz: float,
+    l1_h: float,
+    l2_h: float,
+    c3_f: float,
+    z0_ohm: float,
+) -> Dict[str, object]:
+    """
+    根据“源端导纳 + 当前 C1/C2 + 固定元件参数”反推出真实负载阻抗 ZL。
+
+    参数：
+        y_in: 源端导纳（复数，单位 S）
+        c1_pf: 当前串联电容 C1，单位 pF
+        c2_pf: 当前并联支路电容 C2，单位 pF
+        freq_hz: 工作频率，单位 Hz
+        l1_h: 固定电感 L1，单位 H
+        l2_h: 固定电感 L2，单位 H
+        c3_f: 固定电容 C3，单位 F
+        z0_ohm: 参考阻抗，通常 50 Ω
+
+    返回：
+        一个字典，包含：
+        - ok: 是否成功
+        - note: 说明信息
+        - zin: 源端阻抗
+        - gamma_src: 源端反射系数
+        - zl: 反推出的真实负载阻抗
+        - gamma_load: 负载端反射系数
+    """
+
+    # 初始化返回结果，先给默认失败状态
+    result = {
+        "ok": False,
+        "note": "",
+        "zin": complex(float("nan"), float("nan")),
+        "gamma_src": complex(float("nan"), float("nan")),
+        "zl": complex(float("nan"), float("nan")),
+        "gamma_load": complex(float("nan"), float("nan")),
+    }
+
+    try:
+        # 角频率 w = 2*pi*f
+        omega = 2 * math.pi * freq_hz
+
+        # C1 从 pF 转成 F
+        c1_f = c1_pf * 1e-12
+
+        # C2 从 pF 转成 F
+        c2_f = c2_pf * 1e-12
+
+        # 电容值不能为 0 或负，否则电路无意义
+        if c1_f <= 0 or c2_f <= 0:
+            result["note"] = "C1 或 C2 非法（<=0）"
+            return result
+
+        # 源端导纳过小，相当于开路，求逆会不稳定
+        if abs(y_in) < 1e-18:
+            result["note"] = "源端导纳过小，无法反推"
+            return result
+
+        # 源端阻抗 Zin = 1 / Yin
+        zin = 1 / y_in
+
+        # 计算源端反射系数
+        gamma_src = gamma_from_z(zin, z0_ohm)
+
+        # 计算 C2 阻抗
+        zc2 = z_cap(c2_f, omega)
+
+        # 计算 L2 阻抗
+        zl2 = z_ind(l2_h, omega)
+
+        # C2 串 L2 形成接地支路
+        z_shunt = zc2 + zl2
+
+        # 计算该接地支路导纳
+        y_shunt = 1 / z_shunt
+
+        # 总导纳减去接地支路导纳，得到“右侧串联支路”的导纳
+        y_branch = y_in - y_shunt
+
+        # 若减完后太接近 0，则无法继续求逆
+        if abs(y_branch) < 1e-18:
+            result["note"] = "右侧支路导纳过小，无法反推"
+            return result
+
+        # 右侧整个支路的总阻抗
+        z_branch = 1 / y_branch
+
+        # 计算 C1 阻抗
+        zc1 = z_cap(c1_f, omega)
+
+        # 计算 L1 阻抗
+        zl1 = z_ind(l1_h, omega)
+
+        # C1 串 L1 为串联部分
+        z_series = zc1 + zl1
+
+        # 右端节点看到的等效阻抗 = 右侧总支路阻抗 - 前面的串联阻抗
+        z_right = z_branch - z_series
+
+        # 计算 C3 阻抗
+        zc3 = z_cap(c3_f, omega)
+
+        # 右侧节点的总导纳 = 负载导纳 + C3 导纳
+        # 所以：Yload = 1/Zright - 1/Zc3
+        y_right = 1 / z_right
+        y_c3 = 1 / zc3
+        y_load = y_right - y_c3
+
+        # 如果求出的负载导纳几乎为 0，说明结果接近开路，数值不稳定
+        if abs(y_load) < 1e-18:
+            result["note"] = "求得负载导纳过小，无法反推"
+            return result
+
+        # 真实负载阻抗
+        zl = 1 / y_load
+
+        # 负载端反射系数
+        gamma_load = gamma_from_z(zl, z0_ohm)
+
+        # 到这里说明反推成功
+        result["ok"] = True
+
+        # 备注写 success
+        result["note"] = "success"
+
+        # 保存源端阻抗
+        result["zin"] = zin
+
+        # 保存源端反射系数
+        result["gamma_src"] = gamma_src
+
+        # 保存负载阻抗
+        result["zl"] = zl
+
+        # 保存负载端反射系数
+        result["gamma_load"] = gamma_load
+
+        # 返回结果
+        return result
+
+    except Exception as exc:
+        # 任意异常都返回失败，并记录异常文字
+        result["note"] = f"反推异常: {exc}"
+        return result
+
+
+# ==============================
+# 协议打包与解析函数
+# ==============================
+
+def build_command_frame(
+    frame_counter: int,
+    auto_mode: bool,
+    match_enable: bool,
+    preset_mode: bool,
+    manual_c1_pf: float,
+    manual_c2_pf: float,
+    preset_c1_pf: float,
+    preset_c2_pf: float,
+    freq_comp_word: int,
+) -> bytes:
+    """
+    根据协议，打包一条上位机发送给匹配器的命令帧。
+
+    协议格式：
+        帧头 0x55AA + 16字节数据区
+
+    数据区定义（按协议）：
+        Byte1  : 帧计数
+        Byte2  : 自动/手动模式，0=自动,1=手动
+        Byte3  : 匹配使能，0=停止,1=使能
+        Byte4  : 是否设置预设容值，1=预设模式
+        Byte5-6  : 手动模式串联电容 *10，16位小端
+        Byte7-8  : 手动模式并联电容 *10，16位小端
+        Byte9-10 : 预设模式串联电容 *10，16位小端
+        Byte11-12: 预设模式并联电容 *10，16位小端
+        Byte13-16: 频率补偿字，32位小端
+    """
+
+    # 初始化 16 字节数据区，全先置 0
+    payload = [0] * 16
+
+    # Byte1：帧计数，只取低 8 位
+    payload[0] = frame_counter & 0xFF
+
+    # Byte2：自动/手动模式，自动=0，手动=1
+    payload[1] = 0x00 if auto_mode else 0x01
+
+    # Byte3：匹配使能，停止=0，使能=1
+    payload[2] = 0x01 if match_enable else 0x00
+
+    # Byte4：预设模式，开启则为 1
+    payload[3] = 0x01 if preset_mode else 0x00
+
+    # 把手动 C1 乘 10，符合协议单位
+    manual_c1_x10 = int(round(manual_c1_pf * 10))
+
+    # 把手动 C2 乘 10，符合协议单位
+    manual_c2_x10 = int(round(manual_c2_pf * 10))
+
+    # 把预设 C1 乘 10
+    preset_c1_x10 = int(round(preset_c1_pf * 10))
+
+    # 把预设 C2 乘 10
+    preset_c2_x10 = int(round(preset_c2_pf * 10))
+
+    # 手动 C1 拆成低高字节
+    payload[4:6] = split_u16_le(manual_c1_x10)
+
+    # 手动 C2 拆成低高字节
+    payload[6:8] = split_u16_le(manual_c2_x10)
+
+    # 预设 C1 拆成低高字节
+    payload[8:10] = split_u16_le(preset_c1_x10)
+
+    # 预设 C2 拆成低高字节
+    payload[10:12] = split_u16_le(preset_c2_x10)
+
+    # 频率补偿拆成 4 个字节
+    payload[12:16] = split_i32_le(freq_comp_word)
+
+    # 帧头是固定的 0x55AA
+    frame = bytes([0x55, 0xAA] + payload)
+
+    # 返回完整帧
+    return frame
+
+
+def parse_matcher_frame(raw_frame: bytes, cfg: MatcherConfig) -> Optional[FrameData]:
+    """
+    解析匹配器返回的一帧数据。
+
+    输入：
+        raw_frame: 完整 27 字节，包括 2 字节帧头 + 25 字节数据区
+        cfg: 当前配置，用于后续阻抗反推
+
+    返回：
+        FrameData 对象；如果帧格式不对，则返回 None
+    """
+
+    # 帧长必须正好是 27 字节
+    if len(raw_frame) != 27:
+        return None
+
+    # 帧头必须是 0x55AB
+    if raw_frame[0] != 0x55 or raw_frame[1] != 0xAB:
+        return None
+
+    # 取出 25 字节数据区
+    data = raw_frame[2:]
+
+    # 第1字节：匹配器自己的发送计数
+    counter_rx = data[0]
+
+    # 第2字节：当前模式
+    mode = data[1]
+
+    # 第3字节：协议中重复的模式字节
+    mode_dup = data[2]
+
+    # 第4字节：是否使能匹配
+    match_enable = data[3]
+
+    # 第5-6字节：当前导纳实部 *10000，小端有符号 16 位
+    y_real_raw = int16_from_lo_hi(data[4], data[5])
+
+    # 第7-8字节：当前导纳虚部 *10000，小端有符号 16 位
+    y_imag_raw = int16_from_lo_hi(data[6], data[7])
+
+    # 转成西门子 S
+    y_real_s = y_real_raw / 10000.0
+
+    # 转成西门子 S
+    y_imag_s = y_imag_raw / 10000.0
+
+    # 第9-10字节：当前串联电容 *10，小端无符号 16 位
+    c1_x10 = uint16_from_lo_hi(data[8], data[9])
+
+    # 第11-12字节：当前并联电容 *10，小端无符号 16 位
+    c2_x10 = uint16_from_lo_hi(data[10], data[11])
+
+    # 转成 pF
+    c1_pf = c1_x10 / 10.0
+
+    # 转成 pF
+    c2_pf = c2_x10 / 10.0
+
+    # 第13-16字节：电压幅值原始值 32 位
+    v_amp_raw = uint32_from_4bytes(data[12], data[13], data[14], data[15])
+
+    # 第17-20字节：电流幅值原始值 32 位
+    i_amp_raw = uint32_from_4bytes(data[16], data[17], data[18], data[19])
+
+    # 第21-22字节：相位差原始值 16 位
+    phase_raw = int16_from_lo_hi(data[20], data[21])
+
+    # 第23字节：回显的上位机计数低字节
+    counter_tx_low = data[22]
+
+    # 第24字节：回显的上位机计数高字节
+    counter_tx_high = data[23]
+
+    # 第25字节：固定帧尾 0x1E
+    frame_tail = data[24]
+
+    # 帧尾不对，则认为这帧无效
+    if frame_tail != 0x1E:
+        return None
+
+    # 把源端导纳拼成复数
+    y_in = complex(y_real_s, y_imag_s)
+
+    # 用导纳求真实负载阻抗
+    solve_result = solve_load_from_source_admittance(
+        y_in=y_in,
+        c1_pf=c1_pf,
+        c2_pf=c2_pf,
+        freq_hz=cfg.freq_hz,
+        l1_h=cfg.l1_h,
+        l2_h=cfg.l2_h,
+        c3_f=cfg.c3_f,
+        z0_ohm=cfg.z0_ohm,
+    )
+
+    # 取出源端阻抗
+    zin = solve_result["zin"]
+
+    # 取出源端反射系数
+    gamma_src = solve_result["gamma_src"]
+
+    # 取出负载阻抗
+    zl = solve_result["zl"]
+
+    # 取出负载端反射系数
+    gamma_load = solve_result["gamma_load"]
+
+    # 组织成 FrameData 返回
+    frame = FrameData(
+        timestamp=now_str(),
+        counter_rx=counter_rx,
+        mode=mode,
+        mode_dup=mode_dup,
+        match_enable=match_enable,
+        y_real_s=y_real_s,
+        y_imag_s=y_imag_s,
+        c1_pf=c1_pf,
+        c2_pf=c2_pf,
+        v_amp_raw=v_amp_raw,
+        i_amp_raw=i_amp_raw,
+        phase_raw=phase_raw,
+        counter_tx_low=counter_tx_low,
+        counter_tx_high=counter_tx_high,
+        zin_real_ohm=zin.real,
+        zin_imag_ohm=zin.imag,
+        gamma_src_real=gamma_src.real,
+        gamma_src_imag=gamma_src.imag,
+        gamma_src_abs=abs(gamma_src) if not math.isnan(gamma_src.real) else float("nan"),
+        gamma_src_deg=complex_angle_deg(gamma_src) if not math.isnan(gamma_src.real) else float("nan"),
+        zl_real_ohm=zl.real,
+        zl_imag_ohm=zl.imag,
+        gamma_load_real=gamma_load.real,
+        gamma_load_imag=gamma_load.imag,
+        gamma_load_abs=abs(gamma_load) if not math.isnan(gamma_load.real) else float("nan"),
+        gamma_load_deg=complex_angle_deg(gamma_load) if not math.isnan(gamma_load.real) else float("nan"),
+        solve_ok=1 if solve_result["ok"] else 0,
+        note=str(solve_result["note"]),
+    )
+
+    # 返回解析后的对象
+    return frame
+
+
+# ==============================
+# CSV 保存函数
+# ==============================
+
+def append_frame_to_csv(csv_path: str, frame: FrameData) -> None:
+    """
+    把一帧数据追加保存到 CSV 文件中。
+
+    如果文件不存在，会自动写入表头。
+    """
+    # 把 dataclass 转成字典，键就是列名
+    row_dict = asdict(frame)
+
+    # 构造文件路径对象
+    path_obj = Path(csv_path)
+
+    # 判断文件是否已经存在
+    file_exists = path_obj.exists()
+
+    # 打开 CSV 文件，追加写入
+    with open(path_obj, "a", newline="", encoding="utf-8-sig") as f:
+        # 基于字典的键创建 CSV 写入器
+        writer = csv.DictWriter(f, fieldnames=list(row_dict.keys()))
+
+        # 如果文件原来不存在，先写表头
+        if not file_exists:
+            writer.writeheader()
+
+        # 再写入一行数据
+        writer.writerow(row_dict)
+
+
+# ==============================
+# 稳定性判断函数
+# ==============================
+
+def is_frame_valid_for_dataset(frame: FrameData, cfg: MatcherConfig) -> bool:
+    """
+    判断一帧数据是否值得纳入“有效样本候选”。
+
+    这里做一个比较保守的判断：
+    1. 负载反推必须成功；
+    2. 电压幅值原始值不能太小（避免设备没真正工作）；
+    3. 源端反射系数不能是 NaN。
+    """
+
+    # 反推没成功，直接判无效
+    if frame.solve_ok != 1:
+        return False
+
+    # 原始电压计数太小，通常说明没有正常加功率或数据不稳定
+    if frame.v_amp_raw < cfg.min_v_amp_raw:
+        return False
+
+    # 反射系数不是数字，也不应采集
+    if math.isnan(frame.gamma_src_abs):
+        return False
+
+    # 满足则认为可以进入“稳定性判断”
+    return True
+
+
+def is_history_stable(history: Deque[FrameData], cfg: MatcherConfig) -> bool:
+    """
+    根据最近若干帧，判断匹配是否已经稳定。
+
+    稳定条件：
+    1. 最近帧数达到 cfg.stable_frames；
+    2. 最近这些帧都属于有效候选样本；
+    3. 最近这些帧的 |Gamma_src| 都低于阈值；
+    4. 最近这些帧的 C1 波动很小；
+    5. 最近这些帧的 C2 波动很小。
+    """
+
+    # 帧数不够，不能判稳定
+    if len(history) < cfg.stable_frames:
+        return False
+
+    # 逐帧检查是否都有效
+    for frame in history:
+        if not is_frame_valid_for_dataset(frame, cfg):
+            return False
+
+    # 取出所有源端反射系数幅值
+    gamma_list = [frame.gamma_src_abs for frame in history]
+
+    # 若有任意一帧超出阈值，则还没稳定
+    if any(gamma > cfg.gamma_src_threshold for gamma in gamma_list):
+        return False
+
+    # 取出所有 C1 值
+    c1_list = [frame.c1_pf for frame in history]
+
+    # 取出所有 C2 值
+    c2_list = [frame.c2_pf for frame in history]
+
+    # C1 波动范围
+    c1_span = max(c1_list) - min(c1_list)
+
+    # C2 波动范围
+    c2_span = max(c2_list) - min(c2_list)
+
+    # 如果 C1 波动过大，不稳定
+    if c1_span > cfg.c1_tol_pf:
+        return False
+
+    # 如果 C2 波动过大，不稳定
+    if c2_span > cfg.c2_tol_pf:
+        return False
+
+    # 全部满足，则判定为稳定
+    return True
+
+
+def pick_representative_frame(history: Deque[FrameData]) -> FrameData:
+    """
+    从最近稳定的多帧中，选一帧作为最终保存的样本。
+
+    这里采用“取最后一帧”的策略，原因：
+    1. 实现简单；
+    2. 代表匹配结束时刻；
+    3. 与现场调试逻辑一致。
+    """
+    return history[-1]
+
+
+# ==============================
+# 匹配器串口控制类
+# ==============================
+
+class MatcherSerialController:
+    """
+    匹配器串口控制器。
+
+    这个类把所有串口相关操作封装起来，包括：
+    1. 打开/关闭串口；
+    2. 发送协议命令帧；
+    3. 从串口中搜寻并读取完整返回帧；
+    4. 自动匹配一次并等待稳定后保存样本。
+    """
+
+    def __init__(self, cfg: MatcherConfig):
+        """
+        初始化控制器，但此时还不打开串口。
+        """
+        # 保存配置
+        self.cfg = cfg
+
+        # 串口对象，先设为空
+        self.ser: Optional[serial.Serial] = None
+
+        # 上位机发包计数器
+        self.tx_counter = 0
+
+    def open(self) -> None:
+        """
+        打开串口。
+        """
+        # 若已经打开，则不重复打开
+        if self.ser is not None and self.ser.is_open:
+            return
+
+        # 按配置创建串口对象
+        self.ser = serial.Serial(
+            port=self.cfg.port,
+            baudrate=self.cfg.baudrate,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+            timeout=self.cfg.timeout,
+        )
+
+        # 打开后清空输入缓冲，避免读到旧帧
+        self.ser.reset_input_buffer()
+
+        # 同样清空输出缓冲
+        self.ser.reset_output_buffer()
+
+    def close(self) -> None:
+        """
+        关闭串口。
+        """
+        # 若串口对象存在
+        if self.ser is not None:
+            # 若串口处于打开状态
+            if self.ser.is_open:
+                # 关闭串口
+                self.ser.close()
+
+        # 无论如何都把句柄置空
+        self.ser = None
+
+    def _next_counter(self) -> int:
+        """
+        获取下一个发包计数。
+        """
+        # 计数器加 1，并且限制在 16 位以内
+        self.tx_counter = (self.tx_counter + 1) & 0xFFFF
+
+        # 返回当前计数
+        return self.tx_counter
+
+    def send_command(
+        self,
+        auto_mode: bool,
+        match_enable: bool,
+        preset_mode: bool = False,
+        manual_c1_pf: float = 200.0,
+        manual_c2_pf: float = 400.0,
+        preset_c1_pf: float = 200.0,
+        preset_c2_pf: float = 400.0,
+    ) -> None:
+        """
+        发送一条控制命令给匹配器。
+        """
+
+        # 串口未打开则报错
+        if self.ser is None or (not self.ser.is_open):
+            raise RuntimeError("串口未打开")
+
+        # 取一个新的帧计数
+        counter = self._next_counter()
+
+        # 根据协议打包一帧命令
+        frame = build_command_frame(
+            frame_counter=counter,
+            auto_mode=auto_mode,
+            match_enable=match_enable,
+            preset_mode=preset_mode,
+            manual_c1_pf=manual_c1_pf,
+            manual_c2_pf=manual_c2_pf,
+            preset_c1_pf=preset_c1_pf,
+            preset_c2_pf=preset_c2_pf,
+            freq_comp_word=self.cfg.frequency_compensation_word,
+        )
+
+        # 把完整帧写到串口
+        self.ser.write(frame)
+
+        # 强制发出去
+        self.ser.flush()
+
+    def _read_exact_matcher_frame(self) -> Optional[bytes]:
+        """
+        从串口中寻找一帧完整的匹配器返回数据。
+
+        协议返回帧长度固定为 27 字节：
+            2 字节帧头 + 25 字节数据区
+
+        实现方式：
+        1. 先找帧头 0x55AB；
+        2. 找到后再继续读满剩余 25 字节。
+        """
+        # 串口未打开则报错
+        if self.ser is None or (not self.ser.is_open):
+            raise RuntimeError("串口未打开")
+
+        # 建立一个临时缓存
+        buffer = bytearray()
+
+        # 记录开始时间，用于做超时保护
+        start_time = time.time()
+
+        # 循环读取，直到超时
+        while time.time() - start_time < self.cfg.timeout:
+            # 每次尽量读取一个字节
+            chunk = self.ser.read(1)
+
+            # 没读到，则继续等
+            if not chunk:
+                continue
+
+            # 追加到缓存
+            buffer.extend(chunk)
+
+            # 如果缓存长度大于 2，只保留最后若干字节即可
+            if len(buffer) > 64:
+                buffer = buffer[-64:]
+
+            # 只要缓存里出现帧头，就尝试读满后续数据
+            for idx in range(max(0, len(buffer) - 1)):
+                # 若当前位置和下一字节是 0x55 0xAB
+                if buffer[idx] == 0x55 and buffer[idx + 1] == 0xAB:
+                    # 帧头之后已经在 buffer 里有多少字节
+                    bytes_after_header = len(buffer) - (idx + 2)
+
+                    # 还需要补多少字节才能到 27 字节
+                    need_more = 25 - bytes_after_header
+
+                    # 先把现有部分取出来
+                    frame = bytearray(buffer[idx:])
+
+                    # 如果还没满，就继续读
+                    if need_more > 0:
+                        rest = self.ser.read(need_more)
+                        frame.extend(rest)
+
+                    # 长度够了就返回前 27 字节
+                    if len(frame) >= 27:
+                        return bytes(frame[:27])
+
+        # 超时仍未拿到完整帧，则返回 None
+        return None
+
+    def read_one_frame(self) -> Optional[FrameData]:
+        """
+        读取并解析一帧匹配器返回数据。
+        """
+        # 先尝试取一帧原始字节
+        raw = self._read_exact_matcher_frame()
+
+        # 没读到则返回 None
+        if raw is None:
+            return None
+
+        # 解析原始帧
+        frame = parse_matcher_frame(raw, self.cfg)
+
+        # 返回结果
+        return frame
+
+    def stop_match(self) -> None:
+        """
+        发送“停止匹配”命令。
+        """
+        self.send_command(
+            auto_mode=True,
+            match_enable=False,
+        )
+
+    def start_auto_match(self) -> None:
+        """
+        发送“开始自动匹配”命令。
+        """
+        self.send_command(
+            auto_mode=True,
+            match_enable=True,
+        )
+
+    def set_manual_capacitance(self, c1_pf: float, c2_pf: float) -> None:
+        """
+        设置手动匹配模式下的电容值。
+        """
+        self.send_command(
+            auto_mode=False,
+            match_enable=True,
+            preset_mode=False,
+            manual_c1_pf=c1_pf,
+            manual_c2_pf=c2_pf,
+        )
+
+    def set_preset_capacitance(self, c1_pf: float, c2_pf: float) -> None:
+        """
+        设置预设容值。
+
+        注意：
+        文档里写了“设置完成后设备需重启”。
+        """
+        self.send_command(
+            auto_mode=True,
+            match_enable=False,
+            preset_mode=True,
+            preset_c1_pf=c1_pf,
+            preset_c2_pf=c2_pf,
+        )
+
+    def auto_match_and_capture_one_sample(
+        self,
+        wait_timeout_s: float,
+        extra_wait_after_stable_s: float = 0.0,
+    ) -> Optional[FrameData]:
+        """
+        执行一次自动匹配，并在匹配稳定后抓取一条样本写入 CSV。
+
+        过程：
+        1. 发送开始自动匹配命令；
+        2. 连续接收返回帧；
+        3. 判断最近若干帧是否稳定；
+        4. 若稳定，则取最后一帧为样本，保存到 CSV；
+        5. 发送停止匹配命令；
+        6. 返回该样本。
+        """
+
+        # 先发送自动匹配开始命令
+        self.start_auto_match()
+
+        # 用队列保存最近若干帧
+        history: Deque[FrameData] = deque(maxlen=self.cfg.stable_frames)
+
+        # 记录开始时间
+        start_time = time.time()
+
+        # 循环等待，直到超时
+        while time.time() - start_time < wait_timeout_s:
+            # 读取一帧
+            frame = self.read_one_frame()
+
+            # 如果这一轮没读到有效帧，则继续
+            if frame is None:
+                continue
+
+            # 如用户要求打印每帧，则打印
+            if self.cfg.print_every_frame:
+                print_frame_summary(frame)
+
+            # 放入历史窗口
+            history.append(frame)
+
+            # 判断最近几帧是否稳定
+            if is_history_stable(history, self.cfg):
+                # 若配置了额外等待时间，可再等一下
+                if extra_wait_after_stable_s > 0:
+                    time.sleep(extra_wait_after_stable_s)
+
+                # 选最后一帧作为最终样本
+                chosen = pick_representative_frame(history)
+
+                # 追加写入 CSV
+                append_frame_to_csv(self.cfg.csv_path, chosen)
+
+                # 再发一次停止命令
+                self.stop_match()
+
+                # 返回这条样本
+                return chosen
+
+        # 超时还没稳定，也发停止命令
+        self.stop_match()
+
+        # 返回 None，表示本次未成功抓到样本
+        return None
+
+
+# ==============================
+# 打印辅助函数
+# ==============================
+
+def print_frame_summary(frame: FrameData) -> None:
+    """
+    打印一帧的简要信息，便于现场调试。
+    """
+    print(
+        f"[{frame.timestamp}] "
+        f"C1={frame.c1_pf:.1f} pF, "
+        f"C2={frame.c2_pf:.1f} pF, "
+        f"Y=({frame.y_real_s:+.4f}{frame.y_imag_s:+.4f}j) S, "
+        f"Zin=({frame.zin_real_ohm:+.2f}{frame.zin_imag_ohm:+.2f}j) Ω, "
+        f"|Γsrc|={frame.gamma_src_abs:.4f}, "
+        f"ZL=({frame.zl_real_ohm:+.2f}{frame.zl_imag_ohm:+.2f}j) Ω, "
+        f"|ΓL|={frame.gamma_load_abs:.4f}, "
+        f"solve_ok={frame.solve_ok}, "
+        f"note={frame.note}"
+    )
+
+
+def print_ports() -> None:
+    """
+    打印当前电脑可见的串口列表。
+    """
+    ports = list_serial_ports()
+
+    if not ports:
+        print("当前没有检测到可用串口。")
+        return
+
+    print("当前检测到的串口如下：")
+    for idx, port in enumerate(ports, start=1):
+        print(f"  {idx}. {port}")
+
+
+# ==============================
+# 主程序入口
+# ==============================
+
+if __name__ == "__main__":
+    """
+    这里把你现场最可能改的参数，全部直接列出来。
+    不使用 argparse，不用命令行参数，方便你实地调试时直接改文件。
+    """
+
+    # ==========================================
+    # 一、这里是你最常修改的参数
+    # ==========================================
+
+    # 串口号：先看厂家上位机界面或者设备管理器
+    PORT = "COM10"
+
+    # 波特率：协议文档给的是 115200
+    BAUDRATE = 115200
+
+    # 串口超时时间（秒）
+    TIMEOUT = 0.5
+
+    # 工作频率（Hz）
+    # 说明：如果你现在固定在 13.56 MHz，就直接写 13.56e6
+    FREQ_HZ = 13.56e6
+
+    # 参考阻抗 Z0（欧姆）
+    Z0_OHM = 50.0
+
+    # 你原理图中的固定参数
+    L1_H = 0.83e-6
+    L2_H = 0.10e-6
+    C3_F = 150e-12
+
+    # 判断“自动匹配已经稳定完成”的参数
+    STABLE_FRAMES = 5             # 连续 5 帧稳定
+    C1_TOL_PF = 0.2               # 最近几帧 C1 最大波动不超过 0.2 pF
+    C2_TOL_PF = 0.2               # 最近几帧 C2 最大波动不超过 0.2 pF
+    GAMMA_SRC_THRESHOLD = 0.10    # |Γsrc| < 0.1，对应反射功率比约 < 1%
+
+    # 有些时候设备虽然在回数据，但其实没有真正加功率
+    # 协议没给 V_amp_raw 的物理单位，所以这里只做一个“非零门限”判断
+    MIN_V_AMP_RAW = 1
+
+    # 是否把每一帧都打印出来
+    PRINT_EVERY_FRAME = True
+
+    # 自动匹配等待超时时间（秒）
+    AUTO_MATCH_TIMEOUT_S = 30.0
+
+    # 判断已稳定后，再额外等待一小段时间（秒）
+    EXTRA_WAIT_AFTER_STABLE_S = 0.0
+
+    # CSV 保存路径
+    CSV_PATH = "matcher_dataset.csv"
+
+    # 协议中的“频率补偿字”
+    # 当前文档没有说明单位比例，因此默认先发 0
+    FREQUENCY_COMPENSATION_WORD = 0
+
+    # 手动模式测试时的默认值（pF）
+    DEFAULT_MANUAL_C1_PF = 206.0
+    DEFAULT_MANUAL_C2_PF = 437.0
+
+    # 预设容值测试时的默认值（pF）
+    DEFAULT_PRESET_C1_PF = 206.0
+    DEFAULT_PRESET_C2_PF = 437.0
+
+    # ==========================================
+    # 二、根据上面的参数，创建配置对象
+    # ==========================================
+
+    cfg = MatcherConfig(
+        port=PORT,
+        baudrate=BAUDRATE,
+        timeout=TIMEOUT,
+        freq_hz=FREQ_HZ,
+        z0_ohm=Z0_OHM,
+        l1_h=L1_H,
+        l2_h=L2_H,
+        c3_f=C3_F,
+        stable_frames=STABLE_FRAMES,
+        c1_tol_pf=C1_TOL_PF,
+        c2_tol_pf=C2_TOL_PF,
+        gamma_src_threshold=GAMMA_SRC_THRESHOLD,
+        min_v_amp_raw=MIN_V_AMP_RAW,
+        print_every_frame=PRINT_EVERY_FRAME,
+        csv_path=CSV_PATH,
+        frequency_compensation_word=FREQUENCY_COMPENSATION_WORD,
+    )
+
+    # ==========================================
+    # 三、程序开始运行
+    # ==========================================
+
+    print("=" * 80)
+    print("射频电源自动阻抗匹配器 - 串口控制 / 数据采集 / 负载阻抗反推脚本")
+    print("=" * 80)
+
+    # 先把当前配置打印出来，方便现场确认
+    print("当前运行参数：")
+    print(f"  串口号                : {cfg.port}")
+    print(f"  波特率                : {cfg.baudrate}")
+    print(f"  串口超时              : {cfg.timeout} s")
+    print(f"  工作频率              : {cfg.freq_hz / 1e6:.6f} MHz")
+    print(f"  参考阻抗              : {cfg.z0_ohm:.2f} Ω")
+    print(f"  L1                    : {cfg.l1_h:.3e} H")
+    print(f"  L2                    : {cfg.l2_h:.3e} H")
+    print(f"  C3                    : {cfg.c3_f:.3e} F")
+    print(f"  稳定帧数              : {cfg.stable_frames}")
+    print(f"  C1 稳定容差           : {cfg.c1_tol_pf:.3f} pF")
+    print(f"  C2 稳定容差           : {cfg.c2_tol_pf:.3f} pF")
+    print(f"  |Γsrc| 阈值           : {cfg.gamma_src_threshold:.4f}")
+    print(f"  CSV 输出文件          : {cfg.csv_path}")
+    print(f"  每帧打印              : {cfg.print_every_frame}")
+    print("-" * 80)
+
+    # 先打印串口列表，便于检查
+    print_ports()
+    print("-" * 80)
+
+    # 创建控制器对象
+    controller = MatcherSerialController(cfg)
+
+    try:
+        # 打开串口
+        controller.open()
+
+        # 打开成功提示
+        print(f"串口已打开：{cfg.port}")
+        print("可用命令：")
+        print("  a               -> 自动匹配一次，稳定后保存 1 条样本到 CSV")
+        print("  r               -> 只读取 1 帧并打印")
+        print("  c               -> 连续读取，按 Ctrl+C 结束")
+        print(f"  m               -> 手动设置默认 C1/C2（{DEFAULT_MANUAL_C1_PF}, {DEFAULT_MANUAL_C2_PF}）")
+        print("  m 206 437       -> 手动设置 C1=206 pF, C2=437 pF")
+        print(f"  p               -> 设置默认预设容值（{DEFAULT_PRESET_C1_PF}, {DEFAULT_PRESET_C2_PF}）")
+        print("  p 206 437       -> 设置预设容值 C1=206 pF, C2=437 pF")
+        print("  s               -> 停止匹配")
+        print("  ports           -> 再打印一次串口列表")
+        print("  q               -> 退出程序")
+        print("-" * 80)
+
+        # 进入交互式循环
+        while True:
+            # 获取用户输入
+            cmd_line = input("请输入命令: ").strip()
+
+            # 空输入则继续
+            if not cmd_line:
+                continue
+
+            # 按空格拆分
+            parts = cmd_line.split()
+
+            # 取第一个词作为命令
+            cmd = parts[0].lower()
+
+            # 退出程序
+            if cmd == "q":
+                print("准备退出程序。")
+                break
+
+            # 再打印一次串口列表
+            elif cmd == "ports":
+                print_ports()
+
+            # 自动匹配一次并抓一条样本
+            elif cmd == "a":
+                print("开始自动匹配，等待稳定并保存样本...")
+                sample = controller.auto_match_and_capture_one_sample(
+                    wait_timeout_s=AUTO_MATCH_TIMEOUT_S,
+                    extra_wait_after_stable_s=EXTRA_WAIT_AFTER_STABLE_S,
+                )
+
+                if sample is None:
+                    print("本次自动匹配在超时时间内未抓到稳定样本。")
+                else:
+                    print("已成功保存 1 条样本到 CSV：")
+                    print_frame_summary(sample)
+
+            # 只读一帧
+            elif cmd == "r":
+                print("读取 1 帧中...")
+                frame = controller.read_one_frame()
+
+                if frame is None:
+                    print("未读取到有效帧。")
+                else:
+                    print_frame_summary(frame)
+
+            # 连续读取
+            elif cmd == "c":
+                print("开始连续读取，按 Ctrl+C 结束。")
+                try:
+                    while True:
+                        frame = controller.read_one_frame()
+                        if frame is not None:
+                            print_frame_summary(frame)
+                except KeyboardInterrupt:
+                    print("\n已停止连续读取。")
+
+            # 手动模式
+            elif cmd == "m":
+                if len(parts) == 1:
+                    c1_pf = DEFAULT_MANUAL_C1_PF
+                    c2_pf = DEFAULT_MANUAL_C2_PF
+                elif len(parts) == 3:
+                    c1_pf = float(parts[1])
+                    c2_pf = float(parts[2])
+                else:
+                    print("命令格式错误。示例：m 或 m 206 437")
+                    continue
+
+                controller.set_manual_capacitance(c1_pf, c2_pf)
+                print(f"已发送手动模式命令：C1={c1_pf} pF, C2={c2_pf} pF")
+
+            # 设置预设容值
+            elif cmd == "p":
+                if len(parts) == 1:
+                    c1_pf = DEFAULT_PRESET_C1_PF
+                    c2_pf = DEFAULT_PRESET_C2_PF
+                elif len(parts) == 3:
+                    c1_pf = float(parts[1])
+                    c2_pf = float(parts[2])
+                else:
+                    print("命令格式错误。示例：p 或 p 206 437")
+                    continue
+
+                controller.set_preset_capacitance(c1_pf, c2_pf)
+                print(f"已发送预设容值命令：C1={c1_pf} pF, C2={c2_pf} pF")
+                print("注意：文档说明预设容值设置后，设备需重启才生效。")
+
+            # 停止匹配
+            elif cmd == "s":
+                controller.stop_match()
+                print("已发送停止匹配命令。")
+
+            # 未知命令
+            else:
+                print("未知命令。请输入 a / r / c / m / p / s / ports / q")
+
+    except KeyboardInterrupt:
+        print("\n检测到 Ctrl+C，程序结束。")
+
+    except Exception as exc:
+        print(f"程序运行出错：{exc}")
+
+    finally:
+        # 无论如何都尝试关闭串口
+        try:
+            controller.close()
+        except Exception:
+            pass
+
+        print("串口已关闭，程序结束。")

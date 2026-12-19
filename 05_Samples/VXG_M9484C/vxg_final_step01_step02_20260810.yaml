@@ -1,0 +1,31 @@
+record_type: vxg_final_qualification_partial_real_hardware
+date: 2026-08-10
+project_source_version: 1.0.10
+step01:
+  qualification_status: PASS_CONTINUOUS_RECEIVER_OBSERVATION
+  pass: true
+  duration_min: 30.04
+  valid_frames: 61
+  planned_frames: 61
+  coverage_fraction: 1.0
+  measurement_gaps: 0
+  receiver_segments: 1
+  segment_00:
+    gain_peak_to_peak_db: 0.1296
+    gain_drift_db_per_hour: -0.0431
+  vxg_rf_off_confirmed: true
+step02:
+  pass: true
+  frames_passed: 5
+  frames_total: 5
+  max_relative_level_error_db_range: [0.004, 0.008]
+  on_off_suppression_db_range: [53.6, 55.4]
+  observed_relative_levels_db:
+    Lm9_range: [-8.998453341034404, -8.995412477634975]
+    Lm6_range: [-6.004697054821953, -5.992224775031955]
+    Lm3_range: [-3.0025504906530043, -2.9970457819294745]
+    L0: 0.0
+  vxg_rf_off_confirmed: true
+engineering_conclusion: >-
+  Step01和Step02均真机通过。VXG复杂I/Q长期稳定性和固定Power下数字I/Q相对幅度映射满足DPD使用要求；
+  约10 dB异常继续按绝对功率标定偏置处理，正式实验需外部功率标定。V1.0.15 Step03改为UTS 10 kHz/50%完整100 us短周期脉冲验证；1 kHz长脉冲留给N9021B或后续长时间轴辅助。

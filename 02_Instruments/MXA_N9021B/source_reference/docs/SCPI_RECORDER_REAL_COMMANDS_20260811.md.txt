@@ -1,0 +1,44 @@
+# N9021B A.40.09 SCPI Recorder — Real Commands
+
+These commands were recorded directly by the instrument front-panel SCPI Recorder on 2026-08-11.
+
+## Active Mode & Measurement
+`:INST:CONF:BASIC:WAVeform`
+
+This is the preferred all-in-one configuration command for the current IQ Analyzer Waveform measurement.
+
+## Query Operation Complete
+`*OPC?`
+
+## Center Frequency
+`:SENSe:FREQuency:CENTer 13560000`
+
+## Measurement Time
+`:SENSe:WAVeform:SWEep:TIME 0.002`
+
+## Digital IF Bandwidth
+`:SENSe:WAVeform:DIF:BANDwidth 100000`
+
+These commands replace speculative/legacy parameter paths.
+
+## Geometry observed simultaneously
+Front panel:
+- Meas Time = 2.0000 ms
+- points = 251
+- Digital IF BW = 100.00 kHz
+
+V0.1.5 metadata:
+`FETCh:WAVeform1?`
+returned a first value `8e-6` and one field equal to `251`.
+
+V0.1.5 binary response:
+`READ:WAVeform0?` and FETCH-family queries returned an IEEE block header declaring
+payload length = 2008 bytes.
+
+Consistency:
+- 2008 bytes / 4 bytes per float32 = 502 float values
+- 502 / 2 = 251 candidate I/Q pairs
+- 250 intervals * 8 us = 2.000 ms
+
+This is strong evidence that Waveform0 is the complex I/Q vector and Waveform1 is metadata/summary.
+V0.1.6 fixes only the binary transport: it lets PyVISA read the complete IEEE block rather than one partial TCP/VISA chunk.

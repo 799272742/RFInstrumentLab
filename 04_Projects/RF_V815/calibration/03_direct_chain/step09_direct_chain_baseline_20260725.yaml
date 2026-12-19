@@ -1,0 +1,26 @@
+calibration_id: step09_direct_chain_baseline_20260725
+status: verified_hardware
+repetitions: 10
+overall_quality_ok: true
+reported_sample_rate_mean_sps: 6953103.182465921
+estimated_sample_rate_mean_sps: 6900413.903043841
+estimated_sample_rate_peak_to_peak_sps: 1145.2841937383637
+correlation_minimum: 0.9965518348542475
+correlation_mean: 0.9981203235128081
+nmse_worst_db: -21.621313524218078
+nmse_mean_db: -24.38918396950085
+evm_worst_percent: 8.325962120060188
+evm_mean_percent: 6.089052847784513
+position_psr_minimum_db: 10.23422640376291
+frequency_offset_mean_hz: -4.582119886336847
+gain_magnitude_peak_to_peak_relative: 0.008125992733714239
+boundary_observation:
+  frame_index: 7
+  reference_start_sample: 4074.6033407249383
+  crosses_4096_sample_boundary: true
+  quality_ok: true
+  note: 跨循环边界帧质量低于其余帧但仍通过；保留专项回归。
+safety:
+  vxg_rf_off_confirmed: true
+  temporary_waveform_deleted: true
+  vxg_error_queue: +0,"No error"

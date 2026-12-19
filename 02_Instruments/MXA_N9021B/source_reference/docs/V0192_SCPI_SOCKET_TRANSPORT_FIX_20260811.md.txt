@@ -1,0 +1,76 @@
+# V0.1.9.2：N9021B官方SCPI Socket 5025传输修复
+
+## 为什么V0.1.9.1仍失败
+
+V0.1.9.1已经证明两个不同问题：
+
+1. 系统默认VISA：
+   `VI_ERROR_LIBRARY_NFOUND`
+   ——当前Python进程不能自动找到vendor VISA动态库。
+
+2. `@py + TCPIP0::169.254.227.190::inst0::INSTR`：
+   `VI_ERROR_RSRC_NFOUND`
+   ——pyvisa-py当前无法通过这条VXI-11/INSTR资源建立N9021B会话。
+
+第二条不是N9021B掉线，也不是SCPI错误；它说明`@py`后端本身可以加载，但当前VXI-11资源路线不可用。
+
+## 手册给出的正式替代路线
+
+Keysight N9060-90042的SCPI LAN章节明确说明：
+
+- X-Series可以直接建立SCPI Socket LAN session；
+- 第一实例的SCPI Socket端口为5025；
+- 第二/三/四实例依次为5125/5225/5325；
+- SCPI Socket可通过前面板I/O Config控制；
+- 本项目此前已经验证N9021B TCP 5025可达。
+
+因此V0.1.9.2不再把VXI-11当作唯一远程传输方式。
+
+## N9021B候选顺序
+
+1. 历史selected资源/backend；
+2. `C:/Windows/System32/visa64.dll`显式加载 + VXI-11 INSTR；
+3. 系统default VISA + VXI-11 INSTR；
+4. `@py` + VXI-11 INSTR；
+5. `@py` + `TCPIP0::169.254.227.190::5025::SOCKET`；
+6. 纯Python `socket` + 169.254.227.190:5025。
+
+每条路线都必须通过：
+
+`*IDN? -> Keysight Technologies,N9021B,MY64162020,...`
+
+才会被接受。
+
+## 为什么加入纯Python Socket
+
+它只依赖Python标准库socket，不依赖：
+
+- NI-VISA；
+- Keysight VISA DLL；
+- VXI-11 RPC；
+- pyvisa-py的VXI-11实现。
+
+同时项目内实现了Step07实际需要的：
+
+- SCPI ASCII write/query；
+- IEEE 488.2 definite-length binary block；
+- REAL,32大端float解析；
+- `FETCh:WAVeform0?`二进制读取；
+- VXG `write_raw`波形上传。
+
+因此即使两种VISA路线都失败，只要仪器官方SCPI Socket 5025开启并且网络可达，Step07仍有独立数据路径。
+
+## 新增Step00C
+
+先运行：
+
+`python step00c_transport_probe.py`
+
+它完全只读：
+
+- N9021B：*IDN?、Instrument Port、SCPI Socket Enable；
+- VXG：*IDN?、RF状态查询。
+
+不上传波形、不改变频率、不改变测量模式、不打开或关闭RF。
+
+只有Step00C PASS且VXG RF查询为OFF，才进入Step07。

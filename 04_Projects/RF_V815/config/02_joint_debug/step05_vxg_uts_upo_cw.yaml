@@ -1,0 +1,14 @@
+step:
+  id: step05
+  name: vxg_uts_upo_cw
+  active_task: three_instrument_cw
+run:
+  mode: dry_run
+workflow:
+  carrier_frequency_hz: 13560000.0
+  output_power_dbm: -25.0
+safety:
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false

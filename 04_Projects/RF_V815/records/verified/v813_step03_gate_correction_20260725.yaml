@@ -1,0 +1,30 @@
+record_id: v813_step03_short_capture_frequency_gate_correction_20260725
+project_version: V8.1.3
+source_run_version: V8.1.2
+source_run_time: 2026-07-25T09:17:43+08:00
+status: software_acceptance_rule_corrected
+fixed_chain: VXG→黑色2.4 mm线→粉色细线→S0；A口UTS3036A；B口UPO2104HD CH3；功放断开
+observed_short_capture:
+  downloaded_points: 2500
+  duration_s: 9.996e-7
+  effective_sample_rate_sps: 2.5e9
+  voltage_peak_to_peak_v: 0.04834
+  voltage_ac_rms_v: 0.00495597
+  raw_code_unique_count: 567
+  invalid_word_sentinel_fraction: 0.0
+  fft_diagnostic_frequency_hz: 10182311.934
+  fft_diagnostic_frequency_error_hz: -3377688.066
+  old_result: rejected_by_frequency_gate
+interpretation: 约1微秒的NORMAL短记录用于快速数据出口与波形存在性验证，不适合作为精密载波频率验收；FFT结果保留为诊断值。
+corrected_acceptance_roles:
+  short_capture:
+    validate_waveform_presence: true
+    validate_raw_code_diversity: true
+    validate_invalid_word_fraction: true
+    validate_peak_to_peak_and_ac_rms: true
+    validate_carrier_frequency: false
+  raw_500k:
+    validate_carrier_frequency: true
+    reason: 1.6毫秒长记录和约625赫兹FFT分辨率适合13.56兆赫载波频率验收
+rerun_required: true
+recommended_action: 使用V8.1.3重新从Step01运行到Step09

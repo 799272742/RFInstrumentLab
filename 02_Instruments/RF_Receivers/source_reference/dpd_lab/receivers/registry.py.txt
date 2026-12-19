@@ -1,0 +1,16 @@
+from __future__ import annotations
+from pathlib import Path
+from typing import Any
+import yaml
+PROJECT_ROOT=Path(__file__).resolve().parents[2]
+PROJECT_CONFIG=PROJECT_ROOT/"config/00_project.yaml"
+def load_receiver_selection()->dict[str,Any]:return dict((yaml.safe_load(PROJECT_CONFIG.read_text(encoding="utf-8")) or {}).get("feedback_receiver_selection",{}))
+def receiver_for(use_case:str)->str:
+    cfg=load_receiver_selection(); routes=cfg.get("routes",{}); key=str(use_case).strip(); return str(routes[key]) if key in routes else str(cfg.get("primary","n9021b"))
+def assert_receiver_allowed(receiver:str,use_case:str)->None:
+    r=str(receiver).strip().lower(); u=str(use_case).strip().lower()
+    if r=="uts3036a":
+        from .uts3036a import assert_supported
+        mapping={"cw":"cw","continuous":"continuous_complex_iq","pulse_10khz":"pulse_10khz","pulse_1khz":"pulse_1khz"}; assert_supported(mapping.get(u,u))
+    elif r=="n9021b":return
+    else:raise RuntimeError(f"V8.5.0未注册反馈接收机: {receiver}")

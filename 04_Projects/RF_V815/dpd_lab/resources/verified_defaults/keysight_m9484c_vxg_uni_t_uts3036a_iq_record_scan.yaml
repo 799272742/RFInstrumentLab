@@ -1,0 +1,128 @@
+keysight_m9484c_vxg_uni_t_uts3036a_iq_record_scan:
+  step_label: I/Q记录扫描
+  purpose: UTS3036A IQ复频谱远程自动配置、记录长度扫描与正式采集参数推荐
+
+  carrier_frequency_hz: 13.56e6
+  output_power_dbm: -25.0
+  stimulus_settle_time_s: 1.5
+  point_settle_time_s: 1.0
+  point_interval_s: 0.2
+  baseline_validation_repetitions: 2
+  recommended_validation_repetitions: 3
+
+  # 发布包安全默认值：八项必须全部为false或全部为true。
+  allow_nonvolatile_upload: false
+  enable_rf_output: false
+  physical_connection_confirmed: false
+  splitter_outputs_terminated_confirmed: false
+  power_amplifier_disconnected_confirmed: false
+  uts_iq_option_active_confirmed: false
+  uts_network_checked: false
+  manual_escape_after_run_confirmed: false
+
+  chain_ids:
+    vxg_output_cable: C_TX1
+    downstream_cable: C_TX2
+    excitation_path_definition: TX0 = C_TX1 + C_TX2
+    splitter: S0
+    analyzer_branch: S0-A + CA
+    scope_branch: S0-B + CB
+    measurement: UTS3036A IQ复频谱SPECtrum0复数I/Q
+
+  waveform_basename: DPD_STEP02_IQ_RECORD_SCAN
+  waveform_msus: NVCSVWFM1
+  waveform_sample_rate_sps: 2.0e6
+  fundamental_sample_count: 256
+  upload_sample_count: 4096
+  occupied_half_bandwidth_hz: 400.0e3
+  waveform_amplitude_peak: 0.45
+  waveform_random_seed: 13560
+  csv_decimal_places: 9
+  delete_existing_same_name_before_upload: true
+  delete_project_waveform_after_run: true
+  restore_vxg_signal_state: true
+  set_waveform_header_sample_rate: true
+  set_waveform_header_rms: true
+
+  # 首个点固定复现已经成功的前面板配置，用于验证远程自动配置是否等效。
+  baseline_point:
+    name: baseline_10MHz_100kHz_autoIF
+    span_hz: 10.0e6
+    rbw_hz: 100.0e3
+    if_path_auto: true
+    if_path: B40M
+
+  scan_matrix:
+    span_hz: [10.0e6, 5.0e6, 2.0e6, 1.0e6]
+    rbw_hz: [100.0e3, 30.0e3, 10.0e3]
+    if_path_modes:
+      - name: auto
+        if_path_auto: true
+        if_path: B40M
+      - name: manual_40MHz
+        if_path_auto: false
+        if_path: B40M
+
+  uts_expected_model: UTS3036A
+  uts_expected_serial_number: ASAC125460003
+  uts_expected_firmware: V1.04.0079
+  uts_center_frequency_tolerance_hz: 1.0
+  uts_control_timeout_ms: 5000
+  uts_acquisition_timeout_ms: 45000
+  uts_error_query: DISABLED
+  maximum_uts_error_reads: 20
+
+  # 远程自动配置顺序固定为：停扫→IQ→复频谱预置→再设置全部参数→连续扫。
+  uts_average_enabled: false
+  uts_attenuation_auto: false
+  uts_attenuation_db: 10
+  uts_preamplifier_enabled: false
+  uts_trigger_source: IMMediate
+  uts_transfer_format: ASCII
+  uts_fft_window: HANNing
+  uts_final_continuous_state: true
+  uts_if_path_manual_value: B40M
+
+  uts_info_query: :FETCh:SPECtrum1?
+  uts_iq_query: :FETCh:SPECtrum0?
+  measurement_refresh_timeout_s: 30.0
+  measurement_refresh_poll_interval_s: 0.5
+  spectrum_metadata_span_relative_tolerance: 0.10
+  spectrum_metadata_center_tolerance_hz: 1000.0
+  minimum_iq_points_for_valid_capture: 1
+  minimum_finite_pair_fraction: 1.0
+  minimum_iq_rms_v: 1.0e-9
+  maximum_abs_iq_component_v: 10.0
+  require_exact_iq_value_count: true
+  require_complex_flag: true
+
+  # 推荐配置必须覆盖当前参考信号，并优先最大化记录时间窗。
+  occupied_bandwidth_guard_factor: 1.20
+  minimum_complex_sample_rate_guard_factor: 1.20
+  minimum_valid_record_duration_us: 1.0
+  prefer_if_path_auto_when_tied: true
+  apply_recommended_configuration_at_end: true
+  require_baseline_valid_before_matrix: true
+  continue_on_scan_point_error: true
+  require_all_recommended_validation_captures_valid: true
+  maximum_recommended_point_count_peak_to_peak: 0
+  maximum_recommended_sample_rate_relative_peak_to_peak: 0.01
+
+  save_reference_files: true
+  save_raw_responses_for_every_point: true
+  save_iq_npz_for_every_valid_point: true
+  save_iq_csv_for_baseline_and_recommended_only: true
+  save_scan_summary_csv: true
+  save_scan_summary_yaml: true
+  save_recommendation_yaml: true
+  save_metadata: true
+
+  error_query_vxg: :SYSTem:ERRor?
+  maximum_vxg_error_reads: 30
+  vxg_rf_off_retries: 3
+  vxg_rf_off_retry_delay_s: 0.2
+
+  notes: >-
+    本步骤不是对齐训练步骤，而是先确认远程自动配置可复现已成功的IQ复频谱状态，
+    再扫描Span、RBW和自动/手动40 MHz中频路径，读取SPECtrum1元数据与SPECtrum0
+    复数I/Q，推荐满足带宽和采样率约束的最长有效记录窗。WAVeform0路径禁止使用。

@@ -1,0 +1,43 @@
+# Step07真机最终冻结：PASS_FOR_DPD_DATA_ACQUISITION
+
+日期：2026-08-11
+
+低功率直连：
+M9484C VXG → 黑色2.4 mm → 粉色细线 → 转接头 → N9021B
+
+无功放，13.56 MHz，−30 dBm。
+
+参考复杂I/Q：
+- 4096点
+- 2 MSa/s
+- 2.048 ms周期
+- peak 0.45
+- RMS 0.1527329967
+- PAPR 9.3856 dB
+
+N9021B：
+- 2 MSa/s
+- Digital IF BW 1.6 MHz
+- 1.5 ms
+- Aperture 0.5 μs
+- 3001 complex points
+- Waveform0 6002 float32
+- error queue 0
+
+端到端对齐：
+- orientation = normal
+- correlation = 0.9999490891
+- NMSE = −39.9217 dB
+- EVM = 1.0091%
+- residual frequency offset = −0.4508 Hz
+- effective sample rate = 2,000,000.3003 Sa/s
+- sample-rate error = 0.1502 ppm
+
+安全：
+- RF ON仅在人工令牌后；
+- INIT完成后立即RF OFF；
+- cleanup final RF=0；
+- error queue=0。
+
+结论：
+N9021B已经通过DPD复杂I/Q数据采集资格验证，后续无需重复基础保真度Step07。

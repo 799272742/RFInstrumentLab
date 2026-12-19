@@ -1,0 +1,109 @@
+# Step07：M9484C→N9021B低功率复杂I/Q物理保真度资格验证
+
+## 目的
+
+Step06已经证明N9021B在2 MSa/s下的采样时间轴、点数和二进制I/Q几何完整。
+Step07进一步回答真正的DPD问题：
+
+> 电脑端已知的复杂参考I/Q `x[n]` 经M9484C真实上变频并由N9021B采回后，能否通过时延、采样率、残余频偏、复数方向和复增益对齐，得到高保真的复包络 `y[n]`？
+
+## 固定物理链路
+
+```text
+M9484C VXG RF OUT1
+→ C_TX1 黑色2.4 mm同轴线
+→ C_TX2 粉色细同轴线
+→ 转接头
+→ N9021B RF Input 50 Ω
+```
+
+本步骤**不接功率放大器**。
+
+## 参考I/Q
+
+- Sample Rate：2 MSa/s
+- 长度：4096点
+- 周期：2.048 ms
+- 占用半带宽：±300 kHz
+- 总占用带宽约600 kHz
+- 峰值：0.45
+- Random seed：13560
+- DC：严格置零
+- VXG功率：−30 dBm
+- N9021B记录时间：1.5 ms
+- 预期N9021B复数点数：3001
+
+1.5 ms接收窗小于2.048 ms参考周期，保证一个采集窗内的序列位置具有唯一性，便于可靠对齐。
+
+## 0.8耦合在本步骤中的处理
+
+Step07只显式设置N9021B：
+
+- Sample Rate = 2 MSa/s
+- Measurement Time = 1.5 ms
+
+不强制写Digital IF BW。脚本读取真机实际Digital IF BW并检查其是否足够。
+当前Step06真机结果为2 MSa/s→1.6 MHz Digital IF BW，而本参考信号总占用带宽约600 kHz，因此余量充足。
+
+## 安全流程
+
+脚本会：
+
+1. 连接VXG后立即强制RF OFF并回读确认；
+2. 生成并保存本轮唯一参考I/Q；
+3. 只上传本轮项目专属、带时间戳的VXG波形文件；
+4. 在RF OFF状态下配置VXG与N9021B；
+5. 要求人工输入`START_V019_RF`；
+6. 才开启VXG的Signal/调制/RF，功率固定−30 dBm；
+7. N9021B完成单次采集后**立即关闭并回读VXG RF OFF**；
+8. RF确认关闭后才进行大块I/Q下载和电脑端对齐分析；
+9. 最终只删除本轮创建的精确同名VXG波形，并再次确认RF OFF。
+
+## 运行
+
+```powershell
+conda activate DPDInstrumentLab
+cd "D:\Codex WorkSpace\DPD\MXATest\MXA_N9021B_DPD_Probe_V0_1_9"
+
+python validate_project.py
+python check_environment.py
+python -m pytest tests -q
+python step07_complex_iq_fidelity_qualification.py
+```
+
+运行前只需确认物理链路正确、无功放、N9021B为50 Ω安全输入状态。
+
+## 结果判读
+
+脚本把两个层次分开：
+
+### Acquisition PASS
+
+要求：
+
+- 2 MSa/s实际回读正确；
+- Measurement Time实际回读正确；
+- Digital IF BW覆盖参考波形；
+- INIT/FETCH后Aperture=1/fs；
+- Waveform1 sample time与Aperture一致；
+- Waveform1点数、Waveform0点数、`fs×time+1`一致；
+- 二进制错误队列干净；
+- 采集完成后VXG RF已确认OFF。
+
+### Alignment Quality PASS
+
+初始门槛：
+
+- correlation ≥ 0.98
+- NMSE ≤ −20 dB
+- EVM ≤ 10%
+
+如果Acquisition PASS但质量门槛未过，结果记为：
+
+`ACQUISITION_PASS_ALIGNMENT_QUALITY_NEEDS_REVIEW`
+
+这表示仪器采集链已经成立，只需继续检查频偏、参考序列、复数方向或电脑端对齐，不把它误判为N9021B采集失败。
+
+两个层次均通过时：
+
+`PASS_FOR_DPD_DATA_ACQUISITION`
